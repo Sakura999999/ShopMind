@@ -1,22 +1,30 @@
 # ShopMind
 
-> 先看下面的能力表和请求流程，再看 [Agent 编排](agents/agent_orchestrator.py)、[知识库工具](tooling/knowledge_base.py) 与 [可靠性测试](tests/test_chat_reliability.py)。
+基于 FastAPI 的多 Agent 智能客服系统，支持意图识别、知识库检索、多轮会话记忆和外部工具调用，覆盖通用咨询、技术支持、账单处理与转人工场景。
 
-### 名称与部署迁移
+## 项目介绍
 
-项目名称统一为 **ShopMind**；配置变量使用 `SHOPMIND_*`，Compose 主服务名为 `shopmind`，MCP 资源地址为 `shopmind://knowledge/stats`。原有环境需同步更新变量名和客户端配置。
+客服对话中，不同问题需要不同的处理方式：产品咨询依赖知识库，技术问题需要结合上下文排查，账单问题需要核验字段，复杂问题则需要整理信息后转人工。ShopMind 将这些处理逻辑拆分为四类 Agent，通过统一的意图识别和路由模块调度。
 
-已有 `.env` 的密码、模型 Key 和连接凭据应保留。不要用示例配置覆盖已有凭据。名称变化涉及容器、网络和 Compose 项目名；先备份数据，再停用原部署并使用新的名称启动，避免端口和固定网段冲突。需要复用数据时，应显式挂载原数据卷，不要执行 `down -v`。
+系统使用 LLM、Embedding 和规则融合识别用户意图，根据问题选择单 Agent 处理或主辅 Agent 并行协作。Agent 按需调用 RAG 知识库和业务工具，Redis 与 ChromaDB 分别管理近期会话、摘要、情景记忆和用户画像。
 
-可选 Web 部署要求同级存在 `ShopMindFrontend/` 和 `ShopMindJava/`，并同步修改这两个独立项目的配置。当前仓库不包含它们。
+除了对话流程，项目也实现了工具超时与熔断、专业 Agent 故障回退、会话锁、重复请求回执和调用轨迹查询，并提供自动化测试、异步评测与 Prometheus 监控。
 
-本仓库仅包含代码、配置示例与项目资源。本地数据库、运行日志和私有 `.env` 不提交到仓库。
+### 技术栈
 
-ShopMind 是面向客服场景的多 Agent 应用，提供通用咨询、技术支持、账单处理和升级转人工等处理路径。它把意图识别、Agent 路由、知识库检索、外部工具、会话记忆和评测串在同一条对话链路中，适合学习 Agent 工程、验证业务流程和扩展自己的客服场景。
+| 模块 | 技术 |
+|---|---|
+| 接口服务 | Python、FastAPI、Pydantic、Uvicorn |
+| 模型调用 | Anthropic SDK，接入兼容 Messages 协议的模型服务 |
+| 检索与记忆 | Redis、ChromaDB、在线 Embedding、本地 n-gram 降级 |
+| 工具与规则 | MCP、Markdown Skills |
+| 测试与部署 | pytest、Docker Compose、Nginx、Prometheus |
 
-本仓库是 **Python 后端**，使用 FastAPI 提供 HTTP API，并提供标准 MCP 服务端。配套 Web 前端和 Java 后端位于独立项目中；只运行本仓库即可通过 Swagger 或 HTTP 客户端使用 Python 服务。
+### 运行入口
 
-当前账单工具提供核验字段检查和金额差值计算，人工升级提供交接摘要。实际订单查询、退款执行和工单创建，需要接入对应业务系统。
+本仓库包含 Python 后端，可通过 Swagger 或 HTTP 客户端调用，也可作为 MCP 服务向其他客户端提供知识库工具。按下方步骤启动后，访问 [Swagger 接口文档](http://localhost:8000/docs) 即可调试。
+
+核心实现：[Agent 编排](agents/agent_orchestrator.py) · [意图识别](core/intent_recognizer.py) · [知识库检索](tooling/knowledge_base.py) · [会话记忆](memory/conversation_memory.py) · [可靠性测试](tests/test_chat_reliability.py)
 
 ## 目录
 
@@ -47,6 +55,8 @@ ShopMind 是面向客服场景的多 Agent 应用，提供通用咨询、技术�
 | 动态 Skills | 从 Markdown 文件加载业务规范，根据 Agent 和关键词匹配后注入提示词，支持运行时重载。 |
 | 故障处理与追踪 | 工具超时、缓存、熔断；专业 Agent 故障回退；通过请求 ID 查询调用轨迹。 |
 | 评测与监控 | 异步执行意图及对话质量评测；提供在线统计、Prometheus 指标和路由降权恢复机制。 |
+
+账单 Agent 目前实现核验字段检查与金额差值计算，转人工 Agent 生成交接摘要；订单查询、退款执行和工单创建通过接入业务系统扩展。
 
 ### 一条消息如何处理
 
