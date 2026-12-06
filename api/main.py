@@ -319,6 +319,12 @@ class ChatResponse(BaseModel):
     retryable: bool = False
     error_code: Optional[str] = None
     performance: Dict[str, Any] = Field(default_factory=dict)
+    # 红线判定。must_escalate 为 true 时调用方必须转人工，不得自动发送回复。
+    redline_triggered: bool = False
+    redline_category: str = "NONE"
+    redline_severity: str = "NONE"
+    redline_reason: str = ""
+    redline_matches: List[str] = Field(default_factory=list)
 
 
 class ToolTraceResponse(BaseModel):
@@ -458,6 +464,23 @@ async def chat(req: ChatRequest, http_request: HTTPRequest):
                 retryable=result.retryable,
                 error_code=result.error_code,
                 performance=performance_snapshot(),
+                redline_triggered=bool(getattr(intent_result, "redline", None) and intent_result.redline.triggered),
+                redline_category=(
+                    intent_result.redline.highest_category.name
+                    if getattr(intent_result, "redline", None) else "NONE"
+                ),
+                redline_severity=(
+                    intent_result.redline.severity.name
+                    if getattr(intent_result, "redline", None) else "NONE"
+                ),
+                redline_reason=(
+                    intent_result.redline.summary()
+                    if getattr(intent_result, "redline", None) else ""
+                ),
+                redline_matches=(
+                    [h.matched_text for h in intent_result.redline.hits]
+                    if getattr(intent_result, "redline", None) else []
+                ),
             )
             await _memory.commit_turn(req.user_id, conv_id, client_id, req.message, response.model_dump(),
                                       _orchestrator.get_tool_trace(result.request_id), state=orch_req.conversation_state)

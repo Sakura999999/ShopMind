@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional
 from anthropic import AsyncAnthropic
 
 from core.llm_utils import create_message, extract_text_content
+from core.redline import RedlineCategory, RedlineResult, detect_redline
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,9 @@ class IntentResult:
     latency_ms: float
     source_scores: Dict[str, float] = field(default_factory=dict)
     embedding_source: str = "local-ngram"
+    # 红线判定结果。触发时 intent 固定为 ESCALATION、urgency 固定为 CRITICAL，
+    # 调用方据此跳过自动回复并转人工。
+    redline: Optional["RedlineResult"] = None
 
 
 # ── Few-shot 模板（同时用于 LLM 示例和 Embedding 匹配）────────────────────────
@@ -192,6 +196,14 @@ class IntentRecognizer:
 
         t0 = time.monotonic()
 
+        # 红线先行：命中即锁定，不进入投票。这一层是合规底线，任何分类结果
+        # 都不得覆盖它，所以放在 LLM/向量分支启动之前短路返回。
+        redline = detect_redline(message)
+        if redline.must_escalate:
+            result = self._redline_result(message, redline, t0)
+            self._remember(key, result)
+            return result
+
         # LLM 和向量分支并行；provider=local 仍参与向量投票。
         llm_task = asyncio.create_task(self._llm_recognize(message, history))
         emb_task = asyncio.create_task(self._embedding_recognize(message)) if self._embedding_enabled else None
@@ -220,13 +232,37 @@ class IntentRecognizer:
         )
 
         # LRU 缓存
+        self._remember(key, result, ttl=60 if result.embedding_source == "local-ngram" and self._embedding.enabled else 300)
+        return result
+
+    def _remember(self, key: str, result: IntentResult, ttl: float = 300) -> None:
+        """写入 LRU 缓存。超过容量时丢弃最早的一半。"""
         if len(self._cache) >= 1000:
             for k in list(self._cache)[:500]:
                 del self._cache[k]
                 self._cache_expiries.pop(k, None)
         self._cache[key] = result
-        self._cache_expiries[key] = time.monotonic() + (60 if result.embedding_source == "local-ngram" and self._embedding.enabled else 300)
-        return result
+        self._cache_expiries[key] = time.monotonic() + ttl
+
+    def _redline_result(self, message: str, redline: RedlineResult, started_at: float) -> IntentResult:
+        """
+        把红线命中转成识别结果。
+
+        意图固定为 ESCALATION、紧急度固定为 CRITICAL，不参与任何投票。
+        置信度取 1.0：这是确定性规则，不是概率判断。
+        """
+        return IntentResult(
+            intent=IntentCategory.ESCALATION,
+            confidence=1.0,
+            urgency=UrgencyLevel.CRITICAL,
+            intent_group=self._intent_group(IntentCategory.ESCALATION),
+            entities=self._extract_entities(message),
+            reasoning=f"红线规则命中：{redline.summary()}",
+            latency_ms=(time.monotonic() - started_at) * 1000,
+            source_scores={"redline": 1.0},
+            embedding_source="skipped",
+            redline=redline,
+        )
 
     async def check_embedding(self, message: str) -> Dict[str, Any]:
         """独立验证向量链路；不调用 LLM，也不写入意图识别结果缓存。"""

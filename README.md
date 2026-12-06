@@ -731,3 +731,51 @@ docker-compose.yml             后端及依赖部署
 | [Skills 使用说明](skills/README.md) | 自定义业务规则的格式与加载方式。 |
 
 本 README 介绍当前项目能力、配置和使用方式。
+
+## 红线规则层（强制人工）
+
+`core/redline.py` 在意图识别之前独立运行，用于把高风险邮件强制转入人工队列。
+
+### 为什么单独一层
+
+三路投票（LLM / Embedding / Pattern）本质是概率判断。任何一路都可能把「我要找律师」
+判成普通投诉，只要另外两路置信度更高。拒付、法律、人身安全这类判断一旦漏判，
+代价不是准确率下降而是实际损失，因此这一层刻意绕开投票，命中即锁定。
+
+### 判定顺序
+
+```
+邮件正文
+  ↓
+红线规则（微秒级，确定性）
+  ├─ STRONG 命中 → intent=escalation, urgency=CRITICAL, 直接返回，不调用 LLM/向量
+  └─ WEAK 命中 → 仅打标记，继续走正常分类
+  ↓
+三路投票（原有逻辑）
+```
+
+### 覆盖类别
+
+| 类别 | 严重度 | 示例 |
+|---|---|---|
+| CHARGEBACK | 最高之一 | chargeback、dispute、unauthorized、contracargo、återkrav |
+| LEGAL | 最高 | lawyer、lawsuit、ombudsman、GDPR、abogado、advokat |
+| SAFETY | 高 | allergic reaction、injury、hazard、hospital、alergia |
+| DELIVERED_NOT_RECEIVED | 高 | tracking says delivered but never received |
+| COMPLAINT_ESCALATION | 中 | public review、go to the press |
+
+语言覆盖英语、瑞典语、西班牙语，与客户实际来信语言一致。
+
+### 使用约束
+
+- **只传入客户最新一封正文**，不要拼接引用历史。历史里的 "lawyer" 会把普通邮件误升级。
+- 命中结果通过 API 的 `redline_*` 字段返回，`redline_triggered=true` 时调用方
+  **不得自动发送回复**。
+- 否定句（"I am not going to file a chargeback"）会被降级为 WEAK，不强制升级；
+  否定只在同一分句内生效，跨分句的威胁仍会升级。
+
+### 测试
+
+```bash
+python -m pytest tests/test_redline.py tests/test_redline_integration.py -q
+```

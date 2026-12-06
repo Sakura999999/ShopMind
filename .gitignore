@@ -37,3 +37,6 @@ build-image*.sh
 *~
 *.bak
 docker-compose(1).yml
+
+# Agent 任务板运行时产物
+.expert-taskboards/
