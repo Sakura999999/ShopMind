@@ -24,3 +24,12 @@ enabled: true
 - returns_refund：退货、退款、换货、尺码不合、质量缺陷、错发、损坏
 - logistics：物流时效、无更新、丢件、改址、海关、自提、退回寄件人
 - complaint_experience：服务态度、响应慢、包装、公开曝光、法律监管威胁
+
+## 两个逃逸口类别
+- out_of_scope：与客服诉求无关（闲聊、纯感谢、误发）。只在这封邮件确实不需要客服处理时使用，不要用它回避难判的邮件
+- needs_review：正文信息不足以确定归类（内容截断、指代不明、乱码）。此时把 confidence 压低，不要凭主题猜一个业务类别
+- 这两类的二级意图必须是 other
+
+## 组合约束
+- 二级意图必须与一级类别语义一致，不要跨类组合（例如 logistics 不应配 bank_dispute）
+- 组合矛盾时服务端会降级为 needs_review/other，等于放弃这次分类

@@ -1,5 +1,5 @@
 """
-邮件意图分类：4 个一级类别 + 服务端冻结的分级映射。
+邮件意图分类：6 个一级类别 + 服务端冻结的分级映射。
 
 这一层刻意与 ``core/intent_recognizer.py`` 的 19 类会话意图分开：
 
@@ -14,6 +14,7 @@
    的默认分类——静默降级会让一封拒付邮件被当成普通物流问题排到队尾。
 """
 import json
+import logging
 import math
 import os
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -21,12 +22,19 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from core.redline import detect_redline
 
 # 一级类别，必须与 Chatwoot 的 EmailTriage::Classification::PRIMARY_CATEGORIES 保持一致。
+# 后两个是逃逸口（escape hatch）：没有它们，普通感谢信、误发邮件、上下文缺失的续信
+# 都会被迫塞进一个业务类别，污染分类统计并让真实的业务邮件被稀释。
 PRIMARY_CATEGORIES = (
     "payment_dispute",       # 拒付/支付争议
     "returns_refund",        # 退货/退款/换货
     "logistics",             # 物流
     "complaint_experience",  # 投诉/体验
+    "out_of_scope",          # 范围外：闲聊、纯感谢、与客服诉求无关的来信
+    "needs_review",          # 无法判断，需人工介入
 )
+
+# 无法归类或无法确认组合时使用的二级意图编码。
+OTHER_INTENT = "other"
 
 # 二级意图，必须与 Chatwoot 的 EmailTriage::Classification::SECONDARY_INTENTS 保持一致。
 # 客户用英语、瑞典语、西班牙语和中文写信，所以存的是语言无关的编码。
@@ -63,12 +71,47 @@ SECONDARY_INTENTS = (
 )
 
 # 服务端冻结的分级映射。t0 最高风险，t2 最低。
-# 拒付是资金风险，直接 t0；其余默认 t1，红线命中再升 t0（见 resolve_tier）。
+# 拒付是资金风险，直接 t0；业务类默认 t1，红线命中再升 t0（见 resolve_tier）。
+# out_of_scope 不占紧急队列（t2）；needs_review 需要人工但不紧急（t1）。
 TIER_BY_CATEGORY = {
     "payment_dispute": "t0",
     "returns_refund": "t1",
     "logistics": "t1",
     "complaint_experience": "t1",
+    "out_of_scope": "t2",
+    "needs_review": "t1",
+}
+
+# 一级类别 → 允许的二级意图。组合非法时降级为 needs_review（见 _reconcile_intents），
+# 而不是静默接受：`logistics` + `bank_dispute` 这种组合说明模型对邮件的理解已经错位，
+# 继续沿用它的 primary_category 会把一封拒付邮件排进物流队列。
+#
+# 少数二级意图跨类合法，按实际语义分配：
+#   - legal_action / consumer_protection：既可能是支付争议的施压手段，也可能是泛化投诉的施压手段。
+#   - packaging：破损外箱既是物流问题，也是体验问题（评估集里两类都有标注）。
+# 逃逸口类别只允许 other：它们表达的是「没有业务意图」，带业务二级意图就自相矛盾。
+SECONDARY_BY_PRIMARY = {
+    "payment_dispute": {
+        "chargeback", "dispute", "unauthorized_transaction", "fraud",
+        "bank_dispute", "legal_action", "consumer_protection", "other",
+    },
+    "returns_refund": {
+        "size_fit", "quality_defect", "wrong_item", "damaged_item",
+        "no_longer_needed", "exchange", "refund_status",
+        "refund_amount_dispute", "other",
+    },
+    "logistics": {
+        "no_tracking_update", "delay", "delivered_not_received",
+        "lost_parcel", "returned_to_sender", "customs", "address_change",
+        "pickup", "packaging", "other",
+    },
+    "complaint_experience": {
+        "service_attitude", "slow_response", "packaging",
+        "safety_allergy", "public_exposure", "legal_action",
+        "consumer_protection", "other",
+    },
+    "out_of_scope": {"other"},
+    "needs_review": {"other"},
 }
 
 # 数值越小越严重，便于「多意图取最高风险」比较。
@@ -201,11 +244,13 @@ def build_prompt(
 
     return f"""你是跨境电商客服的邮件意图分类专家。只输出 JSON，不要 markdown，不要解释。
 
-把邮件归入下列 4 个一级类别之一：
+把邮件归入下列 6 个一级类别之一：
 - payment_dispute: 拒付、支付争议、未授权扣款、重复扣款、欺诈、向银行/卡组织申诉
 - returns_refund: 退货、退款、换货、尺码不合、质量缺陷、错发、损坏、退款进度与退款金额争议
 - logistics: 物流时效、运单长时间无更新、丢件、配送破损、改地址、海关、自提、退回寄件人
 - complaint_experience: 服务态度、响应太慢、包装、公开曝光威胁、法律或监管威胁、泛化不满
+- out_of_scope: 与客服诉求无关的来信——闲聊、纯感谢、误发、无具体诉求的通知回复
+- needs_review: 正文信息不足以确定归类（内容截断、指代不明、无法读懂的语言或乱码）
 
 二级意图必须从下列编码中选一个，无法归类用 other：
 {", ".join(SECONDARY_INTENTS)}{policy_block}
@@ -217,10 +262,14 @@ def build_prompt(
 \"\"\"
 
 返回格式（仅 JSON）:
-{{"primary_category": "<4 个类别之一>", "secondary_intent": "<二级意图编码>", "sub_tags": ["<邮件里的原始关键词短语>"], "language": "<ISO 639-1 语言码，如 en/sv/es/zh>", "confidence": <0 到 1 的数字>, "rationale": "<一句话说明，用邮件本身的语言写>"}}
+{{"primary_category": "<6 个类别之一>", "secondary_intent": "<二级意图编码>", "sub_tags": ["<邮件里的原始关键词短语>"], "language": "<ISO 639-1 语言码，如 en/sv/es/zh>", "confidence": <0 到 1 的数字>, "rationale": "<一句话说明，用邮件本身的语言写>"}}
 
 判定规则：
 - 只要出现拒付、未授权交易、欺诈，即使同时抱怨物流，primary_category 也必须是 payment_dispute。
+- 只有确实没有业务诉求时才用 out_of_scope；不要用它回避难判的邮件。
+- 信息不足以下判断时用 needs_review，并把 confidence 压低；不要凭主题猜一个业务类别。
+- out_of_scope 和 needs_review 的 secondary_intent 必须是 other。
+- 二级意图必须与一级类别语义一致，不要跨类组合（例如 logistics 不应配 bank_dispute）。
 - sub_tags 保留邮件原文语言的关键词，不要翻译，不要编造。
 - rationale 用邮件本身的语言写，不要统一翻成英文。
 - 主题只是补充线索，正文才是主要依据。
@@ -253,14 +302,43 @@ def parse_classification(raw: str) -> Dict[str, Any]:
     if not isinstance(category, str) or category.strip() not in PRIMARY_CATEGORIES:
         raise ClassifySchemaError(f"未知的 primary_category: {category!r}")
 
+    category = category.strip()
+    secondary = _normalize_secondary(data.get("secondary_intent"))
+    category, secondary = _reconcile_intents(category, secondary)
+
     return {
-        "primary_category": category.strip(),
-        "secondary_intent": _normalize_secondary(data.get("secondary_intent")),
+        "primary_category": category,
+        "secondary_intent": secondary,
         "sub_tags": _normalize_sub_tags(data.get("sub_tags")),
         "language": normalize_language(data.get("language")),
         "confidence": _normalize_confidence(data.get("confidence")),
         "rationale": _normalize_rationale(data.get("rationale")),
     }
+
+
+def _reconcile_intents(category: str, secondary: Optional[str]) -> Tuple[str, Optional[str]]:
+    """
+    校验「一级类别 + 二级意图」组合是否语义自洽，不自洽就降级为 needs_review/other。
+
+    降级而不是抛异常：模型确实读懂了邮件的一部分（否则它连类别都选不出来），
+    但它的组合自相矛盾——例如 ``logistics`` + ``bank_dispute``。这种情况下保留
+    ``logistics`` 会把一封拒付邮件排进物流队列，所以取更保守的结论：交给人看。
+
+    二级意图缺失（模型没给，或给了白名单外的编码被 ``_normalize_secondary`` 丢弃）
+    不算矛盾：一级类别仍是模型对主诉的判断，照原样保留，二级意图留空。
+    """
+    if secondary is None:
+        return category, None
+
+    allowed = SECONDARY_BY_PRIMARY[category]
+    if secondary in allowed:
+        return category, secondary
+
+    logging.getLogger(__name__).warning(
+        "[classify] 一级/二级意图组合非法，降级为 needs_review/other: primary=%s secondary=%s allowed=%s",
+        category, secondary, sorted(allowed),
+    )
+    return "needs_review", OTHER_INTENT
 
 
 def _normalize_secondary(value: Any) -> Optional[str]:
@@ -340,7 +418,6 @@ async def classify(
     ``prompt_for`` 抛异常时只记 warning 并降级为不注入，绝不让分类失败。
     """
     import asyncio
-    import logging
 
     from core.llm_utils import create_message, extract_text_content
 

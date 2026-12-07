@@ -5,6 +5,8 @@
 """
 import asyncio
 import json
+import pathlib
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -14,6 +16,10 @@ import pytest_asyncio
 
 import api.main as api
 from core.intent_classify import (
+    PRIMARY_CATEGORIES,
+    SECONDARY_BY_PRIMARY,
+    SECONDARY_INTENTS,
+    TIER_BY_CATEGORY,
     ClassifySchemaError,
     ClassifyTimeout,
     ClassifyUnavailable,
@@ -282,3 +288,171 @@ def test_injection_does_not_weaken_enum_validation():
         parse_classification(
             json.dumps({"primary_category": "urgent_vip", "secondary_intent": "refund_status", "confidence": 0.9})
         )
+
+
+# ---------------------------------------------------------------------------
+# F3：逃逸口类别（out_of_scope / needs_review）与主次意图组合校验
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_out_of_scope_accepted_with_lowest_tier(http_client):
+    """纯感谢/闲聊必须能归到 out_of_scope，且不占紧急队列（t2）。"""
+    http, client = http_client
+    client.messages.create.return_value = text_response(
+        classification(
+            primary_category="out_of_scope",
+            secondary_intent="other",
+            sub_tags=["thanks"],
+            rationale="客户只是道谢，没有具体诉求。",
+        )
+    )
+
+    response = await http.post("/intent/classify", json={"text": "Thanks, all good now!"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["primary_category"] == "out_of_scope"
+    assert body["secondary_intent"] == "other"
+    assert body["suggested_tier"] == "t2"
+
+
+@pytest.mark.asyncio
+async def test_needs_review_accepted_with_t1_tier(http_client):
+    """无法判断时用 needs_review：需要人工但不紧急（t1）。"""
+    http, client = http_client
+    client.messages.create.return_value = text_response(
+        classification(
+            primary_category="needs_review",
+            secondary_intent="other",
+            confidence=0.3,
+            rationale="正文被截断，无法确定诉求。",
+        )
+    )
+
+    response = await http.post("/intent/classify", json={"text": "About the thing we discussed earlier..."})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["primary_category"] == "needs_review"
+    assert body["secondary_intent"] == "other"
+    assert body["suggested_tier"] == "t1"
+
+
+@pytest.mark.asyncio
+async def test_incompatible_primary_secondary_downgrades_to_needs_review(http_client):
+    """logistics + bank_dispute 语义矛盾：不得静默接受，必须降级为 needs_review/other。"""
+    http, client = http_client
+    client.messages.create.return_value = text_response(
+        classification(primary_category="logistics", secondary_intent="bank_dispute")
+    )
+
+    response = await http.post("/intent/classify", json={"text": "Parcel late. Also the bank says the debit is disputed."})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["primary_category"] == "needs_review"
+    assert body["secondary_intent"] == "other"
+    # 降级后按 needs_review 的冻结映射算分级，不沿用 logistics 的 t1 语义。
+    assert body["suggested_tier"] == "t1"
+
+
+@pytest.mark.asyncio
+async def test_compatible_combination_passes_through(http_client):
+    """合法组合必须原样通过，降级只针对矛盾组合。"""
+    http, client = http_client
+    client.messages.create.return_value = text_response(
+        classification(primary_category="logistics", secondary_intent="no_tracking_update")
+    )
+
+    response = await http.post("/intent/classify", json={"text": "The tracking has not updated for 9 days."})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["primary_category"] == "logistics"
+    assert body["secondary_intent"] == "no_tracking_update"
+    assert body["suggested_tier"] == "t1"
+
+
+def test_downgrade_emits_a_warning(caplog):
+    """降级必须留下日志，否则非法组合会变成静默行为。"""
+    with caplog.at_level("WARNING", logger="core.intent_classify"):
+        result = parse_classification(
+            json.dumps({"primary_category": "returns_refund", "secondary_intent": "lost_parcel", "confidence": 0.8})
+        )
+
+    assert result["primary_category"] == "needs_review"
+    assert result["secondary_intent"] == "other"
+    assert any("组合非法" in record.getMessage() for record in caplog.records)
+
+
+def test_escape_hatch_categories_only_allow_other():
+    """逃逸口类别带业务二级意图是自相矛盾的，同样要降级。"""
+    result = parse_classification(
+        json.dumps({"primary_category": "out_of_scope", "secondary_intent": "refund_status", "confidence": 0.7})
+    )
+
+    assert result == {
+        "primary_category": "needs_review",
+        "secondary_intent": "other",
+        "sub_tags": [],
+        "language": "und",
+        "confidence": pytest.approx(0.7),
+        "rationale": "",
+    }
+
+
+def test_missing_secondary_keeps_the_primary_category():
+    """二级意图缺失不是矛盾：一级类别仍是对主诉的判断，不该被降级。"""
+    result = parse_classification(json.dumps({"primary_category": "logistics", "confidence": 0.9}))
+
+    assert result["primary_category"] == "logistics"
+    assert result["secondary_intent"] is None
+
+
+def test_combination_table_covers_every_category():
+    """新增一级类别必须同时给出组合表与分级映射，否则会在运行期 KeyError。"""
+    assert set(SECONDARY_BY_PRIMARY) == set(PRIMARY_CATEGORIES)
+    assert set(TIER_BY_CATEGORY) == set(PRIMARY_CATEGORIES)
+    for category, allowed in SECONDARY_BY_PRIMARY.items():
+        assert allowed <= set(SECONDARY_INTENTS), category
+        assert "other" in allowed, category
+
+
+def test_prompt_documents_the_new_categories():
+    """提示词必须给出两个新类别的定义，否则模型无从选择它们。"""
+    prompt = build_prompt("Thanks!", "Re: your order", "en")
+
+    assert "6 个一级类别" in prompt
+    assert "out_of_scope" in prompt
+    assert "needs_review" in prompt
+    assert "与客服诉求无关" in prompt
+
+
+def _chatwoot_classification_rb() -> pathlib.Path:
+    return (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "chatwoot-email-workspace"
+        / "app"
+        / "models"
+        / "email_triage"
+        / "classification.rb"
+    )
+
+
+def _ruby_word_array(source: str, constant: str):
+    block = re.search(rf"{constant} = %w\[(.*?)\]", source, re.S)
+    assert block, f"{constant} not found"
+    return [item.strip() for item in block.group(1).split() if item.strip()]
+
+
+@pytest.mark.skipif(
+    not _chatwoot_classification_rb().exists(),
+    reason="Chatwoot 仓库不在同级目录，无法做跨仓库枚举比对",
+)
+def test_primary_categories_match_chatwoot():
+    """两仓库枚举必须逐字一致：任何不一致都会让 Chatwoot 侧落库校验失败。"""
+    source = _chatwoot_classification_rb().read_text(encoding="utf-8")
+
+    assert _ruby_word_array(source, "PRIMARY_CATEGORIES") == list(PRIMARY_CATEGORIES)
+    assert _ruby_word_array(source, "SECONDARY_INTENTS") == list(SECONDARY_INTENTS)
