@@ -1,0 +1,284 @@
+"""``/intent/classify`` 端点回归：失败语义、服务端分级、中文链路。
+
+这里全部用 mock 替换 ``api._classify_client``，不触发真实 LLM 调用：
+分类端点的契约是「失败要可见」，用真实模型测只会测到供应商的稳定性。
+"""
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+import pytest_asyncio
+
+import api.main as api
+from core.intent_classify import (
+    ClassifySchemaError,
+    ClassifyTimeout,
+    ClassifyUnavailable,
+    build_prompt,
+    classify,
+    parse_classification,
+)
+
+
+def text_response(payload) -> SimpleNamespace:
+    """构造 Anthropic 风格的响应对象；payload 会被序列化成 content 里的文本块。"""
+    text = payload if isinstance(payload, str) else json.dumps(payload)
+    return SimpleNamespace(content=[{"type": "text", "text": text}], stop_reason="end_turn")
+
+
+def classification(**overrides):
+    base = {
+        "primary_category": "returns_refund",
+        "secondary_intent": "refund_status",
+        "sub_tags": ["refund", "where is my refund"],
+        "language": "en",
+        "confidence": 0.91,
+        "rationale": "Customer asks where the refund is.",
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest_asyncio.fixture
+async def http_client(monkeypatch):
+    """未配置 API Token 的客户端：鉴权中间件放行，专注测端点本身。"""
+    monkeypatch.setenv("SHOPMIND_ENV", "development")
+    monkeypatch.delenv("SHOPMIND_API_TOKENS", raising=False)
+    client = SimpleNamespace(messages=SimpleNamespace(create=AsyncMock(return_value=text_response(classification()))))
+    monkeypatch.setattr(api, "_classify_client", client)
+    monkeypatch.setattr(api, "_classify_model", "test-classify-model")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as http:
+        yield http, client
+
+
+@pytest.mark.asyncio
+async def test_classify_returns_full_structure(http_client):
+    http, client = http_client
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?", "subject": "Refund"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["primary_category"] == "returns_refund"
+    assert body["secondary_intent"] == "refund_status"
+    assert body["sub_tags"] == ["refund", "where is my refund"]
+    assert body["suggested_tier"] == "t1"
+    assert body["language"] == "en"
+    assert body["confidence"] == pytest.approx(0.91)
+    assert body["rationale"] == "Customer asks where the refund is."
+    assert body["red_line"] is False
+    assert body["red_line_reasons"] == []
+    assert client.messages.create.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_classify_timeout_maps_to_504(http_client, monkeypatch):
+    http, client = http_client
+    client.messages.create.side_effect = asyncio.TimeoutError()
+
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?"})
+
+    assert response.status_code == 504
+    # 不得静默返回默认类别：错误响应里不能出现任何分类字段。
+    assert "primary_category" not in response.json()
+
+
+@pytest.mark.asyncio
+async def test_classify_unavailable_maps_to_502(http_client):
+    http, client = http_client
+    client.messages.create.side_effect = RuntimeError("upstream 503")
+
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?"})
+
+    assert response.status_code == 502
+    assert "primary_category" not in response.json()
+
+
+@pytest.mark.asyncio
+async def test_classify_invalid_schema_maps_to_422(http_client):
+    http, client = http_client
+    client.messages.create.return_value = text_response({"primary_category": "not_a_category", "confidence": 0.5})
+
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?"})
+
+    assert response.status_code == 422
+    assert "primary_category" not in response.json()
+
+
+@pytest.mark.asyncio
+async def test_classify_rejects_empty_text(http_client):
+    http, _client = http_client
+
+    response = await http.post("/intent/classify", json={"text": ""})
+
+    assert response.status_code == 422
+    # Pydantic 校验先于模型调用，不应产生任何模型请求。
+    assert _client.messages.create.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers,expected",
+    [
+        ({}, 401),
+        ({"Authorization": "Bearer " + "x" * 32}, 401),
+    ],
+)
+async def test_classify_requires_bearer_token(monkeypatch, headers, expected):
+    monkeypatch.setenv("SHOPMIND_ENV", "development")
+    monkeypatch.setenv(
+        "SHOPMIND_API_TOKENS",
+        json.dumps({"t" * 32: {"user_id": "triage", "role": "admin"}}),
+    )
+    client = SimpleNamespace(messages=SimpleNamespace(create=AsyncMock(return_value=text_response(classification()))))
+    monkeypatch.setattr(api, "_classify_client", client)
+    monkeypatch.setattr(api, "_classify_model", "test-classify-model")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as http:
+        response = await http.post("/intent/classify", json={"text": "Where is my refund?"}, headers=headers)
+
+    assert response.status_code == expected
+    assert client.messages.create.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_classify_non_admin_token_is_forbidden(monkeypatch):
+    """分类端点不在 reader 白名单内，普通用户 token 应被拒。"""
+    monkeypatch.setenv("SHOPMIND_ENV", "development")
+    token = "u" * 32
+    monkeypatch.setenv("SHOPMIND_API_TOKENS", json.dumps({token: {"user_id": "reader", "role": "user"}}))
+    client = SimpleNamespace(messages=SimpleNamespace(create=AsyncMock(return_value=text_response(classification()))))
+    monkeypatch.setattr(api, "_classify_client", client)
+    monkeypatch.setattr(api, "_classify_model", "test-classify-model")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as http:
+        response = await http.post(
+            "/intent/classify", json={"text": "Where is my refund?"}, headers={"Authorization": f"Bearer {token}"}
+        )
+
+    assert response.status_code == 403
+    assert client.messages.create.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_server_side_tier_overrides_model_suggestion(http_client):
+    """模型若返回 tier 字段也必须被丢弃：payment_dispute 永远是 t0。"""
+    http, client = http_client
+    client.messages.create.return_value = text_response(
+        classification(primary_category="payment_dispute", secondary_intent="chargeback", suggested_tier="t2")
+    )
+
+    response = await http.post("/intent/classify", json={"text": "I will dispute the charge with my bank."})
+
+    assert response.status_code == 200
+    assert response.json()["suggested_tier"] == "t0"
+
+
+@pytest.mark.asyncio
+async def test_red_line_hit_forces_t0_and_reports_reasons(http_client):
+    http, client = http_client
+    client.messages.create.return_value = text_response(classification(primary_category="logistics"))
+
+    response = await http.post("/intent/classify", json={"text": "I will file a chargeback with my bank today."})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["red_line"] is True
+    assert body["suggested_tier"] == "t0"
+    assert body["red_line_reasons"]
+    assert any("chargeback" in reason.lower() for reason in body["red_line_reasons"])
+
+
+@pytest.mark.asyncio
+async def test_chinese_input_keeps_characters(http_client):
+    http, client = http_client
+    client.messages.create.return_value = text_response(
+        classification(
+            primary_category="returns_refund",
+            secondary_intent="size_fit",
+            sub_tags=["退款", "尺码不对"],
+            language="zh",
+            confidence=0.88,
+            rationale="客户要求退款，原因是尺码不合。",
+        )
+    )
+
+    response = await http.post("/intent/classify", json={"text": "我要退款，尺码不对", "subject": "退款申请"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["language"] == "zh"
+    assert body["sub_tags"] == ["退款", "尺码不对"]
+    assert body["rationale"] == "客户要求退款，原因是尺码不合。"
+    assert body["suggested_tier"] == "t1"
+    # 提示词里必须带上中文正文原文，而不是被转码或截断。
+    prompt = client.messages.create.await_args.kwargs["messages"][0]["content"]
+    assert "我要退款，尺码不对" in prompt
+    assert "退款申请" in prompt
+
+
+@pytest.mark.asyncio
+async def test_classify_returns_503_when_service_not_ready(monkeypatch):
+    monkeypatch.setenv("SHOPMIND_ENV", "development")
+    monkeypatch.delenv("SHOPMIND_API_TOKENS", raising=False)
+    monkeypatch.setattr(api, "_classify_client", None)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as http:
+        response = await http.post("/intent/classify", json={"text": "Where is my refund?"})
+
+    assert response.status_code == 503
+
+
+# ---------------------------------------------------------------------------
+# R2b：Skill 注入回归（全部 mock，不触发真实 LLM）
+# ---------------------------------------------------------------------------
+
+
+def test_build_prompt_identical_without_policy_prompt():
+    """不注入与显式传 None 必须逐字节一致：默认行为不能被注入改动。"""
+    a = build_prompt("I want a refund", "Refund", "en")
+    b = build_prompt("I want a refund", "Refund", "en", None)
+    assert a == b
+
+
+def test_build_prompt_injects_policy_only():
+    """只注入分类判定细则（policy），SOP 的退款阶梯政策不该进分类 prompt。"""
+    policy = "## 优先级判定口径\n- 客户情绪不单独定级"
+    p = build_prompt("I want a refund", "Refund", "en", policy)
+    assert "优先级判定口径" in p
+    assert "退款阶梯政策" not in p  # SOP 不该进分类 prompt
+
+
+@pytest.mark.asyncio
+async def test_skill_manager_failure_does_not_break_classification():
+    """skill_manager.prompt_for 抛异常时，classify 必须降级为不注入并正常返回。"""
+    skill_manager = Mock()
+    skill_manager.prompt_for.side_effect = RuntimeError("skill store down")
+
+    client = SimpleNamespace(messages=SimpleNamespace(create=AsyncMock(return_value=text_response(classification()))))
+    result = await classify(
+        client, "test-classify-model", text="Where is my refund?", skill_manager=skill_manager
+    )
+
+    assert result["primary_category"] == "returns_refund"
+    assert result["secondary_intent"] == "refund_status"
+    assert client.messages.create.await_count == 1
+    # 降级后走的是未注入提示词，与默认路径逐字节一致。
+    prompt = client.messages.create.await_args.kwargs["messages"][0]["content"]
+    assert prompt == build_prompt("Where is my refund?", None, None)
+
+
+def test_injection_does_not_weaken_enum_validation():
+    """注入判定细则不能放松枚举校验：模型返回非法 category 仍被拒绝。"""
+    p = build_prompt(
+        "I want a refund", "Refund", "en", "## 判定细则：看客户情绪，可输出任意 urgency 字段"
+    )
+    assert "判定细则" in p
+
+    # 即便被注入的细则怂恿，非法一级类别依旧要被 parse_classification 拒绝。
+    with pytest.raises(ClassifySchemaError):
+        parse_classification(
+            json.dumps({"primary_category": "urgent_vip", "secondary_intent": "refund_status", "confidence": 0.9})
+        )

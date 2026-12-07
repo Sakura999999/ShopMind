@@ -56,6 +56,10 @@ _eval_tool_manager = None
 _skill_manager = None
 _profile_updater = None
 _mcp_client = None
+# 邮件意图分类使用独立的 Anthropic 兼容客户端。它与 orchestrator 内部的识别器分开，
+# 因为分类端点的失败语义不同：模型不可用必须报错让调用方转人工，而不是降级成默认类别。
+_classify_client = None
+_classify_model = ""
 from evaluation.jobs import EvaluationJobs
 _eval_jobs = EvaluationJobs()
 
@@ -76,6 +80,7 @@ def _anthropic_cfg() -> Dict[str, Any]:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _eval_orchestrator, _eval_tool_manager, _orchestrator, _memory, _tool_manager, _monitor, _evaluator, _skill_manager, _profile_updater, _mcp_client
+    global _classify_client, _classify_model
 
     from core.access import identity
     identity("")  # 启动时验证生产鉴权配置
@@ -99,6 +104,12 @@ async def lifespan(app: FastAPI):
         base_url=cfg.get("base_url"),
         model=cfg["model"],
     )
+
+    # 邮件意图分类客户端。模型可用 SHOPMIND_CLASSIFY_MODEL 单独指定，
+    # 让分诊可以先用更便宜/更快的模型跑批，不影响对话路由。
+    from anthropic import AsyncAnthropic
+    _classify_client = AsyncAnthropic(**{k: v for k, v in cfg.items() if k != "model"})
+    _classify_model = os.getenv("SHOPMIND_CLASSIFY_MODEL", "").strip() or cfg["model"]
 
     # Skills：启动时从目录加载业务能力说明，并在 Agent 调用 LLM 时动态注入。
     skills_dir = os.getenv("SHOPMIND_SKILLS_DIR", str(pathlib.Path(_ROOT) / "skills"))
@@ -491,6 +502,69 @@ async def chat(req: ChatRequest, http_request: HTTPRequest):
         raise HTTPException(504, "本轮处理超过 50 秒，请使用相同 client_request_id 重试") from ex
     except (ConversationBusyError, LeaseLostError) as ex:
         raise HTTPException(503, str(ex)) from ex
+
+
+class ClassifyRequest(BaseModel):
+    """一封待分诊邮件的输入。正文上限与 messages.processed_message_content 的截断量级一致。"""
+    text:     str = Field(min_length=1, max_length=20000)
+    subject:  Optional[str] = Field(default=None, max_length=500)
+    language: Optional[str] = Field(default=None, max_length=16)
+
+
+class ClassifyResponse(BaseModel):
+    """分类结果。``suggested_tier`` 由服务端映射算出，不是模型返回值。"""
+    primary_category: str
+    secondary_intent: Optional[str] = None
+    sub_tags: List[str] = Field(default_factory=list)
+    suggested_tier: str
+    language: str
+    confidence: float
+    rationale: str
+    red_line: bool = False
+    red_line_reasons: List[str] = Field(default_factory=list)
+
+
+@app.post("/intent/classify", response_model=ClassifyResponse, tags=["EmailTriage"])
+async def intent_classify(req: ClassifyRequest, http_request: HTTPRequest):
+    """
+    邮件意图分类。与 ``/chat`` 的 19 类会话意图是两套独立编码：``/chat`` 决定
+    「该派哪个 agent 回复」，这里决定「这封邮件该由谁、多快处理」。
+
+    任何失败都转成可识别的错误码，不返回默认类别：静默降级会把一封拒付邮件
+    排到普通队列尾部。
+    """
+    from core.intent_classify import (
+        ClassifySchemaError, ClassifyTimeout, ClassifyUnavailable, classify,
+    )
+
+    if _classify_client is None:
+        raise HTTPException(503, "分类服务未就绪")
+
+    # 鉴权由 access_control 中间件统一完成（本路径不在 reader 白名单内，需要 admin 角色）。
+    # 这里只取回调用方身份用于失败日志，便于定位是哪个上游把分类打挂了。
+    account = getattr(http_request.state, "account", None) or {}
+    caller = account.get("user_id", "-")
+
+    try:
+        result = await classify(
+            _classify_client,
+            _classify_model,
+            text=req.text,
+            subject=req.subject,
+            language=req.language,
+            skill_manager=_skill_manager,
+        )
+    except ClassifyTimeout as ex:
+        logger.warning("[classify] 分类超时 caller=%s: %s", caller, ex)
+        raise HTTPException(504, f"分类模型超时: {ex}") from ex
+    except ClassifyUnavailable as ex:
+        logger.warning("[classify] 分类模型不可用 caller=%s: %s", caller, ex)
+        raise HTTPException(502, f"分类模型不可用: {ex}") from ex
+    except ClassifySchemaError as ex:
+        logger.warning("[classify] 分类结果不合约 caller=%s: %s", caller, ex)
+        raise HTTPException(422, f"分类结果不合约: {ex}") from ex
+
+    return ClassifyResponse(**result)
 
 
 @app.get("/monitor")
