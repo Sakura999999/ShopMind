@@ -20,7 +20,7 @@ def test_online_batches_caches_templates_and_preserves_space(monkeypatch):
     async def run():
         client=provider(monkeypatch)
         calls=[]
-        async def request(http, texts):
+        async def request(http, texts, purpose):
             calls.append(texts)
             return [[1.0,0.0,0.0] for _ in texts]
         client._request=request
@@ -42,7 +42,7 @@ def test_query_failure_falls_back_with_local_templates_and_cooldown(monkeypatch)
     async def run():
         client=provider(monkeypatch)
         calls=[]
-        async def request(http,texts):
+        async def request(http,texts,purpose):
             calls.append(texts)
             if texts==['question']:
                 raise httpx.HTTPStatusError('rate limit',request=httpx.Request('POST',client.URL),response=httpx.Response(429))
@@ -106,7 +106,7 @@ def test_disabled_embedding_skips_requests_and_uses_two_way_weights(monkeypatch)
 def test_online_failure_diagnostics_do_not_expose_key(monkeypatch, caplog):
     async def run():
         client = provider(monkeypatch)
-        async def fail(http, texts):
+        async def fail(http, texts, purpose):
             raise RuntimeError('private detail: ' + client.key)
         client._request = fail
         await client.vectors('q', {'a': ['t']}, local)
@@ -162,7 +162,7 @@ def test_template_initialization_is_single_flight(monkeypatch):
     async def run():
         client=provider(monkeypatch)
         templates=0
-        async def request(http,texts):
+        async def request(http,texts,purpose):
             nonlocal templates
             if texts==['template']:
                 templates+=1

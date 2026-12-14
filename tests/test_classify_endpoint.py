@@ -7,6 +7,7 @@ import asyncio
 import json
 import pathlib
 import re
+import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -249,6 +250,53 @@ def test_build_prompt_identical_without_policy_prompt():
     assert a == b
 
 
+@pytest.mark.asyncio
+async def test_email_trace_keeps_advisory_candidates_usage_and_verified_evidence(http_client, monkeypatch):
+    from core.performance import record_embedding_call
+    import time
+
+    async def candidates(_):
+        record_embedding_call("BAAI/bge-m3", "query", time.monotonic(), {"total_tokens": 17})
+        return {"source": "siliconflow/BAAI/bge-m3", "candidates": [{"category": "logistics", "score": .97}], "margin": .7}
+
+    monkeypatch.setattr("core.email_intent_candidates.email_intent_candidates", candidates)
+    http, client = http_client
+    client.base_url = "https://api.deepseek.com/anthropic"
+    raw = text_response(classification(evidence_quote="my refund"))
+    raw.model = "deepseek-flash"
+    raw.usage = {"input_tokens": 44, "output_tokens": 10, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 0}
+    client.messages.create.return_value = raw
+    request_id = str(uuid.uuid4())
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?", "request_id": request_id})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["primary_category"] == "returns_refund"
+    assert data["review_reason"] is None
+    assert data["evidence"] == {"start": 9, "end": 18}
+    assert data["trace"]["request_id"] == request_id
+    assert data["trace"]["embedding"]["candidates"][0]["category"] == "logistics"
+    assert data["trace"]["embedding_calls"][0]["tokens"] == 17
+    assert data["trace"]["llm_calls"][0]["input_tokens"] == 44
+    assert data["trace"]["llm_calls"][0]["estimated_cost_usd_nanos"] == 25_800
+    client.messages.create.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_email_trace_records_unverified_evidence_and_provider_failure(http_client):
+    http, client = http_client
+    client.messages.create.return_value = text_response(classification(evidence_quote="not in this email"))
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?", "reply_context": "not in this email"})
+    assert response.json()["review_reason"] == "missing_or_invalid_evidence"
+    assert response.json()["evidence"] is None
+    assert response.json()["trace"]["has_reply_context"] is True
+
+    client.messages.create.side_effect = RuntimeError("provider unavailable")
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?"})
+    assert response.status_code == 502
+    assert response.json()["trace"]["llm_calls"][0]["input_tokens"] is None
+
+
 def test_build_prompt_injects_policy_only():
     """只注入分类判定细则（policy），SOP 的退款阶梯政策不该进分类 prompt。"""
     policy = "## 优先级判定口径\n- 客户情绪不单独定级"
@@ -456,3 +504,42 @@ def test_primary_categories_match_chatwoot():
 
     assert _ruby_word_array(source, "PRIMARY_CATEGORIES") == list(PRIMARY_CATEGORIES)
     assert _ruby_word_array(source, "SECONDARY_INTENTS") == list(SECONDARY_INTENTS)
+
+
+@pytest.mark.asyncio
+async def test_custom_openai_provider_requires_auth_and_records_its_usage(http_client, monkeypatch):
+    from core.email_model_provider import EmailModelProvider, OpenAIChatClient
+
+    http, default_client = http_client
+    body = {"text": "Where is my refund?", "provider": {
+        "protocol": "openai", "base_url": "https://gateway.example/v1", "model": "test-model",
+    }}
+    headers = {"x-shopmind-provider-key": "test-provider-key", "Authorization": "Bearer " + "a" * 32}
+    assert (await http.post("/intent/classify", json=body, headers=headers)).status_code == 403
+    monkeypatch.setenv("SHOPMIND_API_TOKENS", json.dumps({"a" * 32: {"user_id": "chatwoot", "role": "admin"}}))
+
+    def upstream(request):
+        assert request.url.path == "/v1/chat/completions"
+        assert request.headers["Authorization"] == "Bearer test-provider-key"
+        assert json.loads(request.content)["model"] == "test-model"
+        return httpx.Response(200, json={
+            "model": "resolved-model",
+            "choices": [{"message": {"content": json.dumps(classification())}}],
+            "usage": {"prompt_tokens": 120, "prompt_tokens_details": {"cached_tokens": 20}, "completion_tokens": 40},
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as outbound:
+        monkeypatch.setattr(EmailModelProvider, "client",
+                            lambda settings, _, key: OpenAIChatClient(outbound, str(settings.base_url), key))
+        response = await http.post("/intent/classify", json=body, headers=headers)
+
+    assert response.status_code == 200
+    assert default_client.messages.create.await_count == 0
+    trace = response.json()["trace"]
+    assert trace["protocol"] == "openai"
+    assert trace["llm_calls"][0]["model"] == "resolved-model"
+    assert trace["llm_calls"][0]["total_input_tokens"] == 120
+    assert trace["llm_calls"][0]["input_tokens"] == 100
+    assert trace["llm_calls"][0]["cache_read_input_tokens"] == 20
+    assert "estimated_cost_usd_nanos" not in trace["llm_calls"][0]
+    assert "test-provider-key" not in response.text

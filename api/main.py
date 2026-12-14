@@ -26,6 +26,7 @@ from fastapi import FastAPI, HTTPException, Response, UploadFile, File, Query, R
 from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field
+from core.email_model_provider import EmailModelProvider
 from core.performance import collect_performance, measure_stage, performance_snapshot
 
 load_dotenv(pathlib.Path(_ROOT) / '.env')
@@ -84,6 +85,14 @@ async def lifespan(app: FastAPI):
 
     from core.access import identity
     identity("")  # 启动时验证生产鉴权配置
+    if not os.getenv("ANTHROPIC_API_KEY") and os.getenv("SHOPMIND_API_TOKENS"):
+        logger.info("Starting ShopMind for email classification with request-configured providers")
+        app.state.email_triage_only = True
+        try:
+            yield
+        finally:
+            app.state.email_triage_only = False
+        return
     print(BANNER, flush=True)
 
     from agents.agent_orchestrator import AgentOrchestrator, Request, build_shared_rag_tools
@@ -108,7 +117,7 @@ async def lifespan(app: FastAPI):
     # 邮件意图分类客户端。模型可用 SHOPMIND_CLASSIFY_MODEL 单独指定，
     # 让分诊可以先用更便宜/更快的模型跑批，不影响对话路由。
     from anthropic import AsyncAnthropic
-    _classify_client = AsyncAnthropic(**{k: v for k, v in cfg.items() if k != "model"})
+    _classify_client = AsyncAnthropic(max_retries=0, **{k: v for k, v in cfg.items() if k != "model"})
     _classify_model = os.getenv("SHOPMIND_CLASSIFY_MODEL", "").strip() or cfg["model"]
 
     # Skills：启动时从目录加载业务能力说明，并在 Agent 调用 LLM 时动态注入。
@@ -351,6 +360,8 @@ class RecentToolTracesResponse(BaseModel):
 # ── 路由 ──────────────────────────────────────────────────────────────────────
 @app.get("/health")
 async def health():
+    if getattr(app.state, "email_triage_only", False):
+        return {"status": "ok", "agents": {}, "mode": "email_triage"}
     if _orchestrator is None:
         raise HTTPException(503, "服务未就绪")
     return {"status": "ok", "agents": {} if os.getenv("SHOPMIND_API_TOKENS") else _orchestrator.get_stats()}
@@ -509,23 +520,34 @@ class ClassifyRequest(BaseModel):
     text:     str = Field(min_length=1, max_length=20000)
     subject:  Optional[str] = Field(default=None, max_length=500)
     language: Optional[str] = Field(default=None, max_length=16)
+    request_id: Optional[uuid.UUID] = None
+    reply_context: Optional[str] = Field(default=None, max_length=600)
+    provider: Optional[EmailModelProvider] = None
 
 
 class ClassifyResponse(BaseModel):
-    """分类结果。``suggested_tier`` 由服务端映射算出，不是模型返回值。"""
+    """分类结果。``priority_level`` 与 ``suggested_tier`` 均由服务端规则计算。"""
     primary_category: str
+    intents: List[str] = Field(default_factory=list)
     secondary_intent: Optional[str] = None
     sub_tags: List[str] = Field(default_factory=list)
     suggested_tier: str
+    priority_level: str
+    contract_version: str = "email-multi-intent-v1"
     language: str
     confidence: float
     rationale: str
     red_line: bool = False
     red_line_reasons: List[str] = Field(default_factory=list)
+    model: Optional[str] = None
+    classifier_version: Optional[str] = None
+    evidence: Optional[Dict[str, int]] = None
+    review_reason: Optional[str] = None
+    trace: Dict[str, Any] = Field(default_factory=dict)
 
 
 @app.post("/intent/classify", response_model=ClassifyResponse, tags=["EmailTriage"])
-async def intent_classify(req: ClassifyRequest, http_request: HTTPRequest):
+async def intent_classify(req: ClassifyRequest, request: HTTPRequest):
     """
     邮件意图分类。与 ``/chat`` 的 19 类会话意图是两套独立编码：``/chat`` 决定
     「该派哪个 agent 回复」，这里决定「这封邮件该由谁、多快处理」。
@@ -533,38 +555,59 @@ async def intent_classify(req: ClassifyRequest, http_request: HTTPRequest):
     任何失败都转成可识别的错误码，不返回默认类别：静默降级会把一封拒付邮件
     排到普通队列尾部。
     """
+    with collect_performance():
+        if req.provider:
+            import httpx
+            if not request.state.account or request.state.account.get("role") != "admin":
+                raise HTTPException(403, "自定义分类供应商需要管理员令牌")
+            api_key = request.headers.get("x-shopmind-provider-key", "").strip()
+            if not api_key:
+                raise HTTPException(422, "缺少分类供应商密钥")
+            async with httpx.AsyncClient(follow_redirects=False) as http:
+                client = req.provider.client(http, api_key)
+                return await classify_email_with_trace(req, client, req.provider.model, req.provider.protocol)
+        if _classify_client is None:
+            raise HTTPException(503, "分类服务未就绪")
+        return await classify_email_with_trace(req, _classify_client, _classify_model, "anthropic")
+
+
+async def classify_email_with_trace(req: ClassifyRequest, client, model, protocol):
+    from urllib.parse import urlsplit
+    from fastapi.responses import JSONResponse
+    from core.email_intent_candidates import email_intent_candidates
+    from core.email_token_pricing import annotate_email_cost
     from core.intent_classify import (
-        ClassifySchemaError, ClassifyTimeout, ClassifyUnavailable, classify,
+        CLASSIFIER_VERSION, ClassifySchemaError, ClassifyTimeout, ClassifyUnavailable, classify,
     )
 
-    if _classify_client is None:
-        raise HTTPException(503, "分类服务未就绪")
-
-    # 鉴权由 access_control 中间件统一完成（本路径不在 reader 白名单内，需要 admin 角色）。
-    # 这里只取回调用方身份用于失败日志，便于定位是哪个上游把分类打挂了。
-    account = getattr(http_request.state, "account", None) or {}
-    caller = account.get("user_id", "-")
-
+    trace = {"request_id": str(req.request_id or uuid.uuid4()), "embedding": None, "has_reply_context": bool(req.reply_context)}
+    failure = None
     try:
+        if req.text.strip():
+            trace["embedding"] = await email_intent_candidates(req.text.strip())
         result = await classify(
-            _classify_client,
-            _classify_model,
+            client,
+            model,
             text=req.text,
             subject=req.subject,
             language=req.language,
             skill_manager=_skill_manager,
+            reply_context=req.reply_context,
         )
-    except ClassifyTimeout as ex:
-        logger.warning("[classify] 分类超时 caller=%s: %s", caller, ex)
-        raise HTTPException(504, f"分类模型超时: {ex}") from ex
-    except ClassifyUnavailable as ex:
-        logger.warning("[classify] 分类模型不可用 caller=%s: %s", caller, ex)
-        raise HTTPException(502, f"分类模型不可用: {ex}") from ex
-    except ClassifySchemaError as ex:
-        logger.warning("[classify] 分类结果不合约 caller=%s: %s", caller, ex)
-        raise HTTPException(422, f"分类结果不合约: {ex}") from ex
+    except ClassifyTimeout:
+        failure = (504, "分类模型超时")
+    except ClassifyUnavailable:
+        failure = (502, "分类模型不可用")
+    except ClassifySchemaError:
+        failure = (422, "分类结果不合约")
 
-    return ClassifyResponse(**result)
+    trace.update(performance_snapshot(), model=model, protocol=protocol, classifier_version=CLASSIFIER_VERSION)
+    annotate_email_cost(trace, urlsplit(str(getattr(client, "base_url", ""))).hostname)
+    if failure:
+        status, detail = failure
+        logger.warning("[classify] request_id=%s status=%s", trace["request_id"], status)
+        return JSONResponse({"detail": detail, "trace": trace}, status_code=status)
+    return ClassifyResponse(**result, model=model, classifier_version=CLASSIFIER_VERSION, trace=trace)
 
 
 @app.get("/monitor")

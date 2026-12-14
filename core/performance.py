@@ -19,7 +19,7 @@ def _aggregate(rows):
 
 @contextmanager
 def collect_performance():
-    trace = {"stages_ms": {}, "llm_calls": [], "events": {}}
+    trace = {"stages_ms": {}, "llm_calls": [], "embedding_calls": [], "events": {}}
     token = _current.set(trace)
     try:
         yield trace
@@ -45,13 +45,31 @@ def record_event(name):
         trace["events"][name] = trace["events"].get(name, 0) + 1
 
 
+def record_embedding_call(model, purpose, started, usage):
+    trace = _current.get()
+    if trace is not None:
+        tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+        trace["embedding_calls"].append({
+            "provider": "siliconflow", "model": model, "purpose": purpose,
+            "tokens": tokens if type(tokens) is int and tokens >= 0 else None,
+            "latency_ms": round((time.monotonic() - started) * 1000, 1),
+        })
+
+
 def record_llm_call(stage, model, started, status, response=None):
-    row = {"stage": stage, "model": model, "status": status,
+    actual_model = getattr(response, "model", None) or model
+    row = {"stage": stage, "model": actual_model, "status": status,
            "latency_ms": round((time.monotonic() - started) * 1000, 1)}
     usage = getattr(response, "usage", None)
     for field in _token_fields:
         value = usage.get(field) if isinstance(usage, dict) else getattr(usage, field, None)
         row[field] = value if type(value) is int and value >= 0 else None
+    total_input = usage.get("total_input_tokens") if isinstance(usage, dict) else None
+    buckets = [row[field] for field in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")]
+    if type(total_input) is int and total_input >= 0:
+        row["total_input_tokens"] = total_input
+    elif all(value is not None for value in buckets):
+        row["total_input_tokens"] = sum(buckets)
     trace = _current.get()
     if trace is not None:
         trace["llm_calls"].append(row)
