@@ -639,6 +639,8 @@ Authorization: Bearer <ShopMind访问Token>
 
 - 普通用户可访问聊天、共享知识查询、Skills 列表和本地 MCP；聊天身份来自 Token 中的 `user_id`。
 - 管理员可访问评测、轨迹、知识库写入、监控、集成调试等接口。
+- Chatwoot 建议单独签发 `email_triage` 角色。为独立随机令牌配置 `{"user_id":"triage","role":"email_triage","email_store_scopes":["12:34"]}`。此角色只能 POST 到 `/intent/readiness`、`/intent/classify`、`/intent/reply_plan`、`/intent/reply_enhance`。前两个接口在 JSON 传 `store_scope`，回复接口在 `X-ShopMind-Store-Scope` 头传相同的账户与收件箱组合。V9 还要求该组合列入 `SHOPMIND_EMAIL_V9_SCOPES`。
+- 预检还需要 UUID 格式的 `request_id`，可选 `provider` 与分类接口相同。预检不传邮件和供应商密钥，也不调用模型。普通管理员预检也要配置范围。仅邮件模式下未配置自定义模型时返回 422 和 `provider_not_configured`。模型鉴权或配置错误分别返回 422 和 `provider_unauthorized`、`provider_invalid_request`，限流或暂时不可用返回 502，超时返回 504。
 - `/health` 无需认证；启用鉴权后不公开 Agent 明细。
 - 配套前端在连接设置填写 Python API 访问 Token，仅保存在当前页面内存，刷新后需要重新填写。
 

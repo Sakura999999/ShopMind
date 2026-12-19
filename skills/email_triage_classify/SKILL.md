@@ -11,13 +11,13 @@ enabled: true
 ## 优先级判定口径
 - 客户情绪只影响沟通方式，不单独决定优先级
 - 优先级按资金、法律、安全风险和履约影响判断
-- 一封邮件只设一个主意图，可有多个子标签
+- 一封邮件只设一个 primary_category，intents 可包含多个诉求
 
 ## 边界判定规则
 - 必须理解否定句与上下文："I don't want a refund, I want an exchange" 归为换货（returns_refund/exchange），不是退款
 - 只分析客户最新正文，不能被引用历史邮件误导
 - 主题只是补充线索，正文才是主要依据
-- 若邮件同时涉及多个问题，模型只负责判对 primary_category；分级由服务端按风险归并，模型不输出优先级
+- 若邮件同时涉及多个问题，模型只负责判对 primary_category 与 intents；分级由服务端按风险归并，模型不输出优先级
 
 ## 四类判定要点
 - payment_dispute：拒付、支付争议、未授权扣款、向银行/卡组织申诉
@@ -31,5 +31,6 @@ enabled: true
 - 这两类的二级意图必须是 other
 
 ## 组合约束
-- 二级意图必须与一级类别语义一致，不要跨类组合（例如 logistics 不应配 bank_dispute）
-- 组合矛盾时服务端会降级为 needs_review/other，等于放弃这次分类
+- 多意图可跨一级类别：存在具体意图时至少一项匹配主类，即 intents 至少一项（非 other）属于 primary_category，其余诉求原样保留；细分不明可单用 other
+- 例：物流延误 + 重复扣款 → primary_category=payment_dispute，intents=["delay", "duplicate_charge"]（服务端按 P0 处理）
+- 有具体意图但没有任何非 other 二级意图属于 primary_category，或业务类别 intents 为空，服务端会降级为 needs_review/other

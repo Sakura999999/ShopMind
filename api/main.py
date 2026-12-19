@@ -24,8 +24,9 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Response, UploadFile, File, Query, Request as HTTPRequest
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from core.email_model_provider import EmailModelProvider
 from core.performance import collect_performance, measure_stage, performance_snapshot
 
@@ -61,6 +62,14 @@ _mcp_client = None
 # 因为分类端点的失败语义不同：模型不可用必须报错让调用方转人工，而不是降级成默认类别。
 _classify_client = None
 _classify_model = ""
+# Rails waits 12s. Retrieval shares this deadline with inference, leaving time for policy review and transport.
+_EMAIL_CLASSIFY_DEADLINE_S = 11.0
+_EMAIL_TRIAGE_PATHS = frozenset({
+    "/intent/readiness",
+    "/intent/classify",
+    "/intent/reply_plan",
+    "/intent/reply_enhance",
+})
 from evaluation.jobs import EvaluationJobs
 _eval_jobs = EvaluationJobs()
 
@@ -78,6 +87,19 @@ def _anthropic_cfg() -> Dict[str, Any]:
     return cfg
 
 
+def _init_skill_manager():
+    global _skill_manager
+    from core.skill_loader import SkillManager
+
+    skills_dir = os.getenv("SHOPMIND_SKILLS_DIR", str(pathlib.Path(_ROOT) / "skills"))
+    _skill_manager = SkillManager(
+        root_dir=skills_dir,
+        max_prompt_chars=int(os.getenv("SHOPMIND_SKILLS_MAX_PROMPT_CHARS", "5000")),
+    )
+    _skill_manager.load()
+    return _skill_manager
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _eval_orchestrator, _eval_tool_manager, _orchestrator, _memory, _tool_manager, _monitor, _evaluator, _skill_manager, _profile_updater, _mcp_client
@@ -85,6 +107,7 @@ async def lifespan(app: FastAPI):
 
     from core.access import identity
     identity("")  # 启动时验证生产鉴权配置
+    _init_skill_manager()
     if not os.getenv("ANTHROPIC_API_KEY") and os.getenv("SHOPMIND_API_TOKENS"):
         logger.info("Starting ShopMind for email classification with request-configured providers")
         app.state.email_triage_only = True
@@ -102,7 +125,6 @@ async def lifespan(app: FastAPI):
     from tooling.tool_manager import MCPToolManager, Tool
     from memory.conversation_memory import MemoryManager
     from monitor.performance_monitor import PerformanceMonitor
-    from core.skill_loader import SkillManager
 
     cfg = _anthropic_cfg()
     logger.info(f"模型: {cfg['model']}  base_url: {cfg.get('base_url', '(官方)')}")
@@ -119,14 +141,6 @@ async def lifespan(app: FastAPI):
     from anthropic import AsyncAnthropic
     _classify_client = AsyncAnthropic(max_retries=0, **{k: v for k, v in cfg.items() if k != "model"})
     _classify_model = os.getenv("SHOPMIND_CLASSIFY_MODEL", "").strip() or cfg["model"]
-
-    # Skills：启动时从目录加载业务能力说明，并在 Agent 调用 LLM 时动态注入。
-    skills_dir = os.getenv("SHOPMIND_SKILLS_DIR", str(pathlib.Path(_ROOT) / "skills"))
-    _skill_manager = SkillManager(
-        root_dir=skills_dir,
-        max_prompt_chars=int(os.getenv("SHOPMIND_SKILLS_MAX_PROMPT_CHARS", "5000")),
-    )
-    _skill_manager.load()
 
     # Agent 编排器
     _orchestrator = AgentOrchestrator(
@@ -281,7 +295,6 @@ app.add_middleware(
 @app.middleware("http")
 async def access_control(request: HTTPRequest, call_next):
     from core.access import identity
-    from fastapi.responses import JSONResponse
     try:
         account = identity(request.headers.get("authorization", ""))
     except (ValueError, TypeError):
@@ -290,9 +303,18 @@ async def access_control(request: HTTPRequest, call_next):
     if account is not None and request.url.path != "/health" and request.method != "OPTIONS":
         if not account:
             return JSONResponse({"detail": "需要有效 Bearer Token"}, status_code=401)
-        reader = request.url.path in {"/chat", "/search", "/knowledge/stats", "/skills", "/mcp", "/mcp/"}
-        if not reader and account["role"] != "admin":
-            return JSONResponse({"detail": "该接口需要管理员权限"}, status_code=403)
+        role = account["role"]
+        if role == "email_triage":
+            if request.method != "POST" or request.url.path not in _EMAIL_TRIAGE_PATHS:
+                return JSONResponse({"detail": "该接口需要管理员权限"}, status_code=403)
+            if request.url.path in {"/intent/reply_plan", "/intent/reply_enhance"}:
+                scope = request.headers.get("X-ShopMind-Store-Scope")
+                if not scope or scope not in account.get("email_store_scopes", []):
+                    return JSONResponse({"detail": "无权访问该门店范围"}, status_code=403)
+        else:
+            reader = request.url.path in {"/chat", "/search", "/knowledge/stats", "/skills", "/mcp", "/mcp/"}
+            if not reader and role != "admin":
+                return JSONResponse({"detail": "该接口需要管理员权限"}, status_code=403)
     is_chat = request.url.path == "/chat" and request.method == "POST"
     started = time.monotonic()
     if is_chat and _monitor is not None and "requests_total" in _monitor._prom:
@@ -406,7 +428,6 @@ async def chat(req: ChatRequest, http_request: HTTPRequest):
 
     def render(reply):
         if reply.status == "failed":
-            from fastapi.responses import JSONResponse
             return JSONResponse(reply.model_dump(), status_code=503)
         return reply
 
@@ -522,6 +543,15 @@ class ClassifyRequest(BaseModel):
     language: Optional[str] = Field(default=None, max_length=16)
     request_id: Optional[uuid.UUID] = None
     reply_context: Optional[str] = Field(default=None, max_length=600)
+    store_scope: Optional[str] = Field(default=None, pattern=r"^[1-9][0-9]*:[1-9][0-9]*$")
+    provider: Optional[EmailModelProvider] = None
+
+
+class ReadinessRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    store_scope: str = Field(pattern=r"^[1-9][0-9]*:[1-9][0-9]*$")
+    request_id: uuid.UUID
     provider: Optional[EmailModelProvider] = None
 
 
@@ -546,6 +576,53 @@ class ClassifyResponse(BaseModel):
     trace: Dict[str, Any] = Field(default_factory=dict)
 
 
+def _store_scope_allowed(account: dict, scope: Optional[str]) -> bool:
+    scopes = account.get("email_store_scopes")
+    return isinstance(scopes, list) and scope is not None and scope in scopes
+
+
+def _default_model_unavailable_response():
+    if getattr(app.state, "email_triage_only", False):
+        return JSONResponse({"code": "provider_not_configured"}, status_code=422)
+    raise HTTPException(503, "分类服务未就绪")
+
+
+@app.post("/intent/readiness", tags=["EmailTriage"])
+async def intent_readiness(req: ReadinessRequest, request: HTTPRequest):
+    """无模型就绪检查：只回显请求与分类器契约，不调用供应商、不读取密钥。"""
+    from core.intent_classify import (
+        CLASSIFIER_VERSION, V9_CLASSIFIER_REVISION, V9_CLASSIFIER_VERSION, v9_scope_enabled,
+    )
+
+    account = getattr(request.state, "account", None)
+    role = account.get("role") if isinstance(account, dict) else None
+    if role not in {"email_triage", "admin"}:
+        raise HTTPException(403, "该接口需要管理员或邮件分诊权限")
+    if not _store_scope_allowed(account, req.store_scope):
+        raise HTTPException(403, "无权访问该门店范围")
+
+    if req.provider:
+        model = req.provider.model
+        protocol = req.provider.protocol
+    else:
+        if _classify_client is None or not _classify_model:
+            return _default_model_unavailable_response()
+        model = _classify_model
+        protocol = "anthropic"
+
+    use_v9 = v9_scope_enabled(req.store_scope)
+    payload: Dict[str, Any] = {
+        "request_id": str(req.request_id),
+        "store_scope": req.store_scope,
+        "model": model,
+        "protocol": protocol,
+        "classifier_version": V9_CLASSIFIER_VERSION if use_v9 else CLASSIFIER_VERSION,
+    }
+    if use_v9:
+        payload["classifier_revision"] = V9_CLASSIFIER_REVISION
+    return payload
+
+
 @app.post("/intent/classify", response_model=ClassifyResponse, tags=["EmailTriage"])
 async def intent_classify(req: ClassifyRequest, request: HTTPRequest):
     """
@@ -555,59 +632,424 @@ async def intent_classify(req: ClassifyRequest, request: HTTPRequest):
     任何失败都转成可识别的错误码，不返回默认类别：静默降级会把一封拒付邮件
     排到普通队列尾部。
     """
+    account = getattr(request.state, "account", None)
+    role = account.get("role") if isinstance(account, dict) else None
+    # Legacy admin callers can classify without store-specific features.
+    authorized = role in {"admin", "email_triage"} and _store_scope_allowed(account, req.store_scope)
+    store_scope = req.store_scope if authorized else None
+    if role == "email_triage" and not store_scope:
+        raise HTTPException(403, "无权访问该门店范围")
+    inbox_knowledge = bool(store_scope and request.headers.get("x-shopmind-knowledge") == "inbox")
     with collect_performance():
         if req.provider:
             import httpx
-            if not request.state.account or request.state.account.get("role") != "admin":
-                raise HTTPException(403, "自定义分类供应商需要管理员令牌")
+            if role not in {"admin", "email_triage"}:
+                raise HTTPException(403, "自定义分类供应商需要管理员或邮件分诊令牌")
             api_key = request.headers.get("x-shopmind-provider-key", "").strip()
             if not api_key:
-                raise HTTPException(422, "缺少分类供应商密钥")
+                return JSONResponse({"code": "provider_not_configured", "detail": "缺少分类供应商密钥"}, status_code=422)
             async with httpx.AsyncClient(follow_redirects=False) as http:
                 client = req.provider.client(http, api_key)
-                return await classify_email_with_trace(req, client, req.provider.model, req.provider.protocol)
+                return await classify_email_with_trace(
+                    req, client, req.provider.model, req.provider.protocol, store_scope=store_scope,
+                    inbox_knowledge=inbox_knowledge,
+                )
         if _classify_client is None:
-            raise HTTPException(503, "分类服务未就绪")
-        return await classify_email_with_trace(req, _classify_client, _classify_model, "anthropic")
+            return _default_model_unavailable_response()
+        return await classify_email_with_trace(
+            req, _classify_client, _classify_model, "anthropic", store_scope=store_scope,
+            inbox_knowledge=inbox_knowledge,
+        )
 
 
-async def classify_email_with_trace(req: ClassifyRequest, client, model, protocol):
+ReplyIntentCode = Literal[
+    "quality_defect", "damaged_item", "wrong_item", "missing_item",
+    "size_fit", "exchange",
+    "no_longer_needed", "return_instructions", "return_shipping_fee",
+    "refund_request", "refund_amount_dispute", "refund_status",
+    "no_tracking_update", "delay", "lost_parcel", "returned_to_sender",
+    "customs", "pickup", "tracking_request", "delivery_estimate", "shipping_coverage",
+    "address_change",
+    "service_attitude", "slow_response", "packaging", "unresolved_issue",
+]
+
+
+class ReplyPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    language: Literal["en", "zh", "es", "sv"]
+    intents: List[ReplyIntentCode] = Field(min_length=1, max_length=10)
+    policy_intents: List[ReplyIntentCode] = Field(max_length=2)
+    case_intents: List[ReplyIntentCode] = Field(max_length=2)
+    order_status: Literal["matched", "no_match", "ambiguous", "unavailable", "not_available"]
+
+    @field_validator("intents", "policy_intents", "case_intents")
+    @classmethod
+    def _deduplicate(cls, value):
+        if len(set(value)) != len(value):
+            raise ValueError("意图列表不得重复")
+        return value
+
+    @model_validator(mode="after")
+    def _intent_membership(self):
+        current = set(self.intents)
+        if not set(self.policy_intents) <= current or not set(self.case_intents) <= current:
+            raise ValueError("policy_intents 与 case_intents 必须属于本次 intents")
+        return self
+
+
+class ReplyPlanResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    skill: Literal["email_reply_v1"]
+    segments: List[str] = Field(min_length=1, max_length=2)
+
+
+@app.post("/intent/reply_plan", response_model=ReplyPlanResponse, tags=["EmailTriage"])
+async def intent_reply_plan(req: ReplyPlanRequest):
+    """零模型回复分段规划：仅从独立技能读取映射并返回去重后的主题 ID。"""
+    if _skill_manager is None:
+        raise HTTPException(503, "Skills 未初始化")
+    from core.email_reply_plan import ReplyPlanRequestError, ReplyPlanSkillUnavailable, select_reply_plan
+    try:
+        return select_reply_plan(
+            _skill_manager,
+            language=req.language,
+            intents=req.intents,
+            policy_intents=req.policy_intents,
+            case_intents=req.case_intents,
+            order_status=req.order_status,
+        )
+    except ReplyPlanSkillUnavailable as ex:
+        raise HTTPException(503, "回复规划技能不可用") from ex
+    except ReplyPlanRequestError as ex:
+        raise HTTPException(422, str(ex)) from ex
+
+
+class ReplyEnhanceExample(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    id: int = Field(gt=0)
+    text: str = Field(min_length=1, max_length=400)
+
+    @field_validator("text")
+    @classmethod
+    def _text_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("示例文本不能为空")
+        return value
+
+
+class ReplyEnhanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    language: Literal["en", "zh", "es", "sv"]
+    intents: List[ReplyIntentCode] = Field(min_length=1, max_length=10)
+    query: str = Field(min_length=1, max_length=800)
+    examples: List[ReplyEnhanceExample] = Field(default_factory=list, max_length=8)
+    provider: Optional[EmailModelProvider] = None
+
+    @field_validator("query")
+    @classmethod
+    def _query_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("正文不能为空")
+        return value
+
+    @field_validator("intents")
+    @classmethod
+    def _deduplicate_intents(cls, value):
+        if len(set(value)) != len(value):
+            raise ValueError("意图列表不得重复")
+        return value
+
+    @field_validator("examples")
+    @classmethod
+    def _unique_example_ids(cls, value):
+        if len({example.id for example in value}) != len(value):
+            raise ValueError("示例 id 不得重复")
+        return value
+
+
+class ReplyEnhanceResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    opening: Optional[Literal["empathy", "thanks", "neutral"]] = None
+    focus: Optional[ReplyIntentCode] = None
+    retrieval: Literal["bge_m3", "unavailable", "none"]
+    selected_ids: List[int] = Field(default_factory=list, max_length=2)
+    trace: Dict[str, Any] = Field(default_factory=dict)
+
+
+@app.post("/intent/reply_enhance", response_model=ReplyEnhanceResponse, tags=["EmailTriage"])
+async def intent_reply_enhance(req: ReplyEnhanceRequest, request: HTTPRequest):
+    """回复草稿增强：BGE-M3 检索范例 + 单次短模型调用，失败时返回空值并保留 trace。"""
+    from core.email_reply_enhance import enhance_reply
+
+    account = getattr(request.state, "account", None)
+    role = account.get("role") if isinstance(account, dict) else None
+    if role not in {"admin", "email_triage"}:
+        raise HTTPException(403, "该接口需要管理员权限")
+    if not _email_embedding_enabled():
+        req = req.model_copy(update={"examples": []})
+    with collect_performance():
+        if req.provider:
+            import httpx
+            api_key = request.headers.get("x-shopmind-provider-key", "").strip()
+            if not api_key:
+                return JSONResponse({"code": "provider_not_configured", "detail": "缺少分类供应商密钥"}, status_code=422)
+            async with httpx.AsyncClient(follow_redirects=False) as http:
+                client = req.provider.client(http, api_key)
+                return await enhance_reply(req, client, req.provider.model)
+        if _classify_client is None:
+            return _default_model_unavailable_response()
+        return await enhance_reply(req, _classify_client, _classify_model)
+
+
+def _email_embedding_enabled() -> bool:
+    raw = os.getenv("SHOPMIND_EMAIL_EMBEDDING_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off", "disabled"}
+
+
+def _email_v6_retrieval_enabled() -> bool:
+    raw = os.getenv("SHOPMIND_EMAIL_INTENT_V6_RETRIEVAL_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off", "disabled"}
+
+
+def _intent_evidence_offsets(value) -> Dict[str, Dict[str, int]]:
+    if not isinstance(value, dict):
+        return {}
+    offsets: Dict[str, Dict[str, int]] = {}
+    for intent_code, span in value.items():
+        if not isinstance(intent_code, str) or not isinstance(span, dict):
+            continue
+        start = span.get("start")
+        end = span.get("end")
+        if type(start) is int and type(end) is int:
+            offsets[intent_code] = {"start": start, "end": end}
+    return offsets
+
+
+_ATTRIBUTION_ROLES = {"request", "cause", "risk", "unknown"}
+
+
+def _intent_attribution_trace(value) -> Dict[str, Any]:
+    """Keep only safe position/role fields; never echo email text or raw model roles."""
+    if not isinstance(value, dict):
+        return {"items": [], "unattributed": []}
+    items = []
+    raw_items = value.get("items")
+    if isinstance(raw_items, list):
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            code = item.get("code")
+            role = item.get("role")
+            start, end = item.get("start"), item.get("end")
+            clause_index = item.get("clause_index")
+            if not isinstance(code, str) or not code:
+                continue
+            if role not in _ATTRIBUTION_ROLES:
+                role = "unknown"
+            if type(start) is not int or type(end) is not int:
+                continue
+            if type(clause_index) is not int and clause_index is not None:
+                clause_index = None
+            items.append({
+                "code": code,
+                "role": role,
+                "clause_index": clause_index,
+                "start": start,
+                "end": end,
+                "preferred": item.get("preferred") is True,
+            })
+    raw_unattributed = value.get("unattributed")
+    unattributed = [
+        code for code in raw_unattributed if isinstance(code, str) and code
+    ] if isinstance(raw_unattributed, list) else []
+    return {"items": items, "unattributed": unattributed}
+
+
+def _plan_email_experts(result: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        from core.email_experts import plan_email_experts
+        return plan_email_experts(result)
+    except Exception as ex:
+        return {"error": type(ex).__name__}
+
+
+def _email_policy_skip_reason(result: Dict[str, Any], route: str) -> Optional[str]:
+    if route == "approved_exact":
+        return "approved_exact"
+    if not isinstance(result, dict):
+        return None
+    priority = result.get("priority_level")
+    tier = result.get("suggested_tier")
+    if (
+        (isinstance(priority, str) and priority.strip().lower() == "p0")
+        or (isinstance(tier, str) and tier.strip().lower() == "t0")
+        or result.get("red_line") is True
+    ):
+        return "p0"
+    return None
+
+
+async def _review_email_policies(
+    plan: Dict[str, Any], result: Dict[str, Any], store_scope: Optional[str], route: str
+) -> Dict[str, Any]:
+    try:
+        from core.email_policy import review_email_policies
+        return await review_email_policies(plan, result, store_scope, route=route)
+    except Exception:
+        return {"status": "error", "experts": []}
+
+
+async def classify_email_with_trace(
+    req: ClassifyRequest, client, model, protocol, store_scope: Optional[str] = None, *, inbox_knowledge: bool = False
+):
     from urllib.parse import urlsplit
-    from fastapi.responses import JSONResponse
-    from core.email_intent_candidates import email_intent_candidates
+    from core.email_intent_candidates import email_intent_candidates, secondary_status
+    from core.email_intent_routing import RoutingThresholds, routing_hints
     from core.email_token_pricing import annotate_email_cost
     from core.intent_classify import (
-        CLASSIFIER_VERSION, ClassifySchemaError, ClassifyTimeout, ClassifyUnavailable, classify,
+        CLASSIFIER_VERSION,
+        V9_CLASSIFIER_VERSION,
+        V9_CLASSIFIER_REVISION,
+        ClassifyProviderAuthError,
+        ClassifyProviderInvalidRequest,
+        ClassifySchemaError,
+        ClassifyTimeout,
+        ClassifyUnavailable,
+        classify,
+        v9_scope_enabled,
     )
 
-    trace = {"request_id": str(req.request_id or uuid.uuid4()), "embedding": None, "has_reply_context": bool(req.reply_context)}
+    deadline = asyncio.get_running_loop().time() + _EMAIL_CLASSIFY_DEADLINE_S
+    use_v9 = v9_scope_enabled(store_scope)
+    uses_secondary = use_v9 or CLASSIFIER_VERSION in {"email-intent-v6", "email-intent-v7", "email-intent-v8"}
+    trace = {
+        "request_id": str(req.request_id or uuid.uuid4()),
+        "embedding": None,
+        "has_reply_context": bool(req.reply_context),
+        "case_route": {},
+        "route": "llm",
+        "intent_evidence": {},
+        "expert_plan": {},
+        "policy_review": {},
+    }
     failure = None
-    try:
-        if req.text.strip():
-            trace["embedding"] = await email_intent_candidates(req.text.strip())
-        result = await classify(
-            client,
-            model,
-            text=req.text,
-            subject=req.subject,
-            language=req.language,
-            skill_manager=_skill_manager,
-            reply_context=req.reply_context,
-        )
-    except ClassifyTimeout:
-        failure = (504, "分类模型超时")
-    except ClassifyUnavailable:
-        failure = (502, "分类模型不可用")
-    except ClassifySchemaError:
-        failure = (422, "分类结果不合约")
+    result = None
+    if inbox_knowledge:
+        trace["case_route"] = {"decision": "inbox_managed"}
+    else:
+        try:
+            from core.email_case_router import route_email
+            routed, case_trace = route_email(req.text, req.subject, req.reply_context, store_scope)
+            trace["case_route"] = case_trace
+            if routed:
+                result = routed
+                trace["route"] = "approved_exact"
+        except Exception as ex:
+            trace["case_route"] = {"error": type(ex).__name__}
 
-    trace.update(performance_snapshot(), model=model, protocol=protocol, classifier_version=CLASSIFIER_VERSION)
-    annotate_email_cost(trace, urlsplit(str(getattr(client, "base_url", ""))).hostname)
+    try:
+        if result is None:
+            text = req.text.strip()
+            candidate_hints = ""
+            embedding_enabled = _email_embedding_enabled()
+            secondary_enabled = uses_secondary and _email_v6_retrieval_enabled()
+            if text and embedding_enabled and (not uses_secondary or secondary_enabled):
+                try:
+                    if uses_secondary:
+                        retrieval = {"secondary": True}
+                        if use_v9:
+                            retrieval["thresholds"] = RoutingThresholds(min_score=0.70)
+                        elif CLASSIFIER_VERSION == "email-intent-v8":
+                            retrieval["shadow_thresholds"] = RoutingThresholds(min_score=0.70)
+                        trace["embedding"] = await email_intent_candidates(text, **retrieval)
+                        candidate_hints = routing_hints(trace["embedding"])
+                    else:
+                        trace["embedding"] = await email_intent_candidates(text)
+                except Exception as ex:
+                    trace["embedding"] = {
+                        "source": "unavailable",
+                        "reason": type(ex).__name__,
+                        "candidates": [],
+                    }
+                    if uses_secondary:
+                        trace["embedding"]["secondary"] = secondary_status("embedding_error")
+            elif uses_secondary:
+                reason = "empty_text" if not text else "disabled"
+                trace["embedding"] = {
+                    "source": "skipped",
+                    "candidates": [],
+                    "secondary": secondary_status(reason),
+                }
+            routing_options = {"candidate_hints": candidate_hints} if uses_secondary else {}
+            if use_v9:
+                routing_options["use_v9"] = True
+            async with asyncio.timeout_at(deadline):
+                result = await classify(
+                    client,
+                    model,
+                    text=req.text,
+                    subject=req.subject,
+                    language=req.language,
+                    skill_manager=_skill_manager,
+                    reply_context=req.reply_context,
+                    **routing_options,
+                )
+    except ClassifyProviderAuthError as ex:
+        failure = (422, "分类模型供应商鉴权失败", ex.code)
+    except ClassifyProviderInvalidRequest as ex:
+        failure = (422, "分类模型供应商请求或模型配置无效", ex.code)
+    except (ClassifyTimeout, TimeoutError):
+        failure = (504, "分类模型超时", None)
+    except ClassifyUnavailable:
+        failure = (502, "分类模型不可用", None)
+    except ClassifySchemaError:
+        failure = (422, "分类结果不合约", None)
+
+    response_model = None if trace["route"] == "approved_exact" else model
+    version = V9_CLASSIFIER_VERSION if use_v9 and trace["route"] == "llm" else CLASSIFIER_VERSION
+    trace.update(performance_snapshot(), model=response_model, protocol=protocol, classifier_version=version)
+    if version == V9_CLASSIFIER_VERSION:
+        trace["classifier_revision"] = V9_CLASSIFIER_REVISION
+        trace["role_contract_version"] = "r2"
+    trace.setdefault("llm_calls", [])
+    if trace["route"] != "approved_exact":
+        annotate_email_cost(trace, urlsplit(str(getattr(client, "base_url", ""))).hostname)
     if failure:
-        status, detail = failure
+        status, detail, code = failure
         logger.warning("[classify] request_id=%s status=%s", trace["request_id"], status)
-        return JSONResponse({"detail": detail, "trace": trace}, status_code=status)
-    return ClassifyResponse(**result, model=model, classifier_version=CLASSIFIER_VERSION, trace=trace)
+        payload = {"detail": detail, "trace": trace}
+        if code is not None:
+            payload["code"] = code
+        return JSONResponse(payload, status_code=status)
+    if result is not None:
+        trace["intent_evidence"] = _intent_evidence_offsets(result.get("intent_evidence", {}))
+        if "intent_attribution" in result:
+            trace["intent_attribution"] = _intent_attribution_trace(result.pop("intent_attribution"))
+        if version == V9_CLASSIFIER_VERSION and "role_issues" in result:
+            trace["role_issues"] = result.pop("role_issues")
+        if version == V9_CLASSIFIER_VERSION and "evidence_issues" in result:
+            trace["evidence_issues"] = result.pop("evidence_issues")
+        if "conditional_intents" in result:
+            trace["conditional_intents"] = result.pop("conditional_intents")
+        trace["expert_plan"] = _plan_email_experts(result)
+        if version == V9_CLASSIFIER_VERSION:
+            from core.email_workflow import build_email_workflow
+            trace["workflow"] = build_email_workflow({**result, "trace": trace})
+        skip_reason = "inbox_managed" if inbox_knowledge else _email_policy_skip_reason(result, trace["route"])
+        if skip_reason is not None:
+            trace["policy_review"] = {"status": "skipped", "reason": skip_reason, "experts": []}
+        else:
+            trace["policy_review"] = await _review_email_policies(
+                trace["expert_plan"], result, store_scope, trace["route"]
+            )
+    payload = dict(result)
+    payload.update(model=response_model, classifier_version=version, trace=trace)
+    return ClassifyResponse(**payload)
 
 
 @app.get("/monitor")

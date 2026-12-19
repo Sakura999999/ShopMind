@@ -100,6 +100,9 @@ _RULES: Dict[RedlineCategory, Dict[str, List[Tuple[str, str, RedlineSeverity]]]]
             ("cb_en_dispute_with", r"\bdispute\b.*\b(with|to)\s+(my|the|your)?\s*(bank|credit\s+card|card\s+company|card\s+issuer|paypal|stripe)\b", _STRONG),
             ("cb_en_weak_dispute", r"\bdispute\b", _WEAK),
         ],
+        "it": [
+            ("cb_it_card_cloned", r"\bcarta(?:\s+di\s+(?:credito|debito))?\s+(?:è\s+(?:stata\s+)?|era\s+(?:stata\s+)?)clonata\b", _STRONG),
+        ],
         "sv": [
             ("cb_sv_aterkrav", r"\b(återkrav|aterkrav|kortreklamation)\b", _STRONG),
             ("cb_sv_bestrida", r"\b(bestrida|bestrider)\s+(betalning\w*|transaktion\w*|belopp\w*|faktura\w*|köpet|kopet)\b", _STRONG),
@@ -119,6 +122,7 @@ _RULES: Dict[RedlineCategory, Dict[str, List[Tuple[str, str, RedlineSeverity]]]]
             ("lg_en_legal_action", r"\b(legal\s+action|take\s+legal|legal\s+proceedings|lawsuit|sue\s+(you|the\s+company))\b", _STRONG),
             ("lg_en_consumer_protection", r"\b(consumer\s+protection|trading\s+standards|ombudsman|small\s+claims)\b", _STRONG),
             ("lg_en_regulator", r"\b(regulator|regulatory\s+(body|authority)|report\s+you\s+to)\b", _STRONG),
+            ("lg_en_report_authorities", r"\b(?:report|refer|escalate)(?:\s+(?:this|the\s+(?:matter|case|issue)|your\s+(?:business|company)))?\s+to\s+(?:[\w& -]{1,32},\s*){0,3}(?:[\w& -]{1,32}\s+and\s+)?(?:the\s+)?(?:(?:relevant|competent|local|appropriate)\s+)?authorities\b", _STRONG),
             ("lg_en_gdpr", r"\b(gdpr|data\s+protection\s+authority|dpa\s+complaint)\b", _STRONG),
             ("lg_en_weak_legal", r"\blegal\b", _WEAK),
         ],
@@ -176,6 +180,7 @@ _RULES: Dict[RedlineCategory, Dict[str, List[Tuple[str, str, RedlineSeverity]]]]
     },
     RedlineCategory.COMPLAINT_ESCALATION: {
         "en": [
+            ("ce_en_publish_complaint", r"\b(?:negative|disappointed|terrible|awful|unacceptable|horrible)\b[\s\S]{0,180}?\b(?:i|we)(?:['’]ll|\s+will)\s+(?:communicate|share|publish|post)\s+(?:this|it|my\s+experience|our\s+experience)\s+(?:online|publicly|on\s+(?:the\s+internet|social\s+media))\b", _STRONG),
             ("ce_en_public", r"\b(post\s+(this|it)\s+(on|to)\s+(social\s+media|twitter|x|facebook|trustpilot|reddit)|leave\s+a\s+(bad\s+)?review|expose\s+(you|this))\b", _STRONG),
             ("ce_en_media", r"\b(go\s+to\s+the\s+(press|media)|contact\s+the\s+(press|media|newspaper))\b", _STRONG),
             ("ce_en_escalate", r"\b(speak\s+to\s+(your|the)\s+(manager|supervisor)|escalate\s+this)\b", _WEAK),
@@ -191,20 +196,40 @@ _RULES: Dict[RedlineCategory, Dict[str, List[Tuple[str, str, RedlineSeverity]]]]
     },
 }
 
-# 否定上下文：命中词前若出现这些短语，则弱化为 WEAK，避免「我不是要起诉」误判。
-# 只对同一分句内生效，且只作用于其后紧跟的内容。
+# 否定上下文：只弱化否定结构直接支配的命中，避免「I am not satisfied and I will
+# file a chargeback」这类并列新分句被误判为否定。
 _NEGATION_PATTERNS = [
-    r"\bnot\s+(a|an|going\s+to|trying\s+to|want\s+to)\b",
-    r"\b(i\s+am\s+not|i'm\s+not|we\s+are\s+not|we're\s+not)\b",
+    r"\bnot\s+(?:a|an|going\s+to|trying\s+to|want\s+to|planning\s+to|intending\s+to|willing\s+to|interested\s+in)\b",
+    r"\b(?:i['’]m|we['’]re|you['’]re|they['’]re|he['’]s|she['’]s|it['’]s)\s+not\b",
+    r"\b(?:won['’]t|wouldn['’]t|can['’]t|cannot|couldn['’]t|don['’]t|doesn['’]t|didn['’]t|"
+    r"isn['’]t|aren['’]t|wasn['’]t|weren['’]t|haven['’]t|hasn['’]t|hadn['’]t|shouldn['’]t|mustn['’]t)\b",
+    r"\b(?:am|is|are|was|were|will|would|shall|should|can|could|do|does|did|have|has|had)\s+not\b",
     r"\bno\s+need\s+to\b",
-    r"\bdon't\s+want\s+to\b",
-    r"\bdo\s+not\s+want\s+to\b",
+    r"\bno\s+intention\s+(?:of|to)\b",
+    r"\bno\s+plans?\s+to\b",
+    r"\bnever\s+(?:going\s+to|want\s+to|intend\s+to|plan\s+to)\b",
+    r"\bnever\s+(?:file\w*|threaten\w*|take\w*|sue\w*|contact\w*|report\w*|disput\w*|request\w*|ask\w*|pursu\w*)\b",
 ]
 
 _NEGATION_RE = re.compile("|".join(_NEGATION_PATTERNS), re.IGNORECASE)
 
-# 分句边界：否定只在同一分句内生效。
-_CLAUSE_SPLIT_RE = re.compile(r"[.;!?\n]")
+# 分句边界：标点，以及逗号后开启新主句的情况；否定只在同一分句内生效。
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[.;!?\n]|,\s*(?=(?:i|we|you|they|he|she|it|my|our|your|the\s+company)\b|"
+    r"(?:will|would|shall|should|can|could|must|am|is|are|was|were|have|has|had|do|does|did)\b)",
+    re.IGNORECASE,
+)
+
+# 否定结构之后若出现并列的新命题（新主语或新谓语），否定不再作用于其后的内容。
+_NEW_PROPOSITION_RE = re.compile(
+    r"\b(?:and|but|however|yet|so|because|since|although|though|while|whereas)\b\s+"
+    r"(?=(?:i|we|you|they|he|she|it|my|our|your|the\s+company)\b|"
+    r"(?:will|would|shall|should|can|could|must|am|is|are|was|were|have|has|had|do|does|did|"
+    r"want|wants|need|needs|plan|plans|intend|intends|expect|expects|demand|demands|request|requests|"
+    r"won['’]t|wouldn['’]t|can['’]t|couldn['’]t|don['’]t|doesn['’]t|didn['’]t|"
+    r"isn['’]t|aren['’]t|wasn['’]t|weren['’]t|haven['’]t|hasn['’]t|hadn['’]t|shouldn['’]t)\b)",
+    re.IGNORECASE,
+)
 
 
 def _normalize(text: str) -> str:
@@ -223,6 +248,25 @@ def _clause_of(text: str, position: int) -> str:
     return text[start:position]
 
 
+def _is_negated(text: str, position: int, matched_text: str = "") -> bool:
+    """仅当否定结构在同一命题内支配命中内容时，才算真正否定。"""
+    clause = _clause_of(text, position)
+    for negation in _NEGATION_RE.finditer(clause):
+        after = clause[negation.end():]
+        if re.match(r"\s+(?:only|just)\b", after):
+            continue
+        if _NEW_PROPOSITION_RE.search(after + matched_text):
+            continue
+        return True
+    return False
+
+
+_SWEDISH_DELAY = re.compile(r"\bförsen(?:ad|at|ade|ing|ingen)\b")
+_HANDOVER = re.compile(
+    r"\b(?:levererad|levererat|utlämnad|utlämnat|signerad|signerat|kvitterat|mottaget|delivered|signed)\b"
+)
+
+
 def detect_redline(text: str) -> RedlineResult:
     """
     判定一段文本是否触发红线。
@@ -238,6 +282,7 @@ def detect_redline(text: str) -> RedlineResult:
         )
 
     normalized = _normalize(text)
+    handover_reported = _HANDOVER.search(normalized) is not None
     hits: List[RedlineHit] = []
 
     for category, by_language in _RULES.items():
@@ -246,8 +291,7 @@ def detect_redline(text: str) -> RedlineResult:
                 for match in re.finditer(pattern, normalized, re.IGNORECASE):
                     effective = severity
                     # 否定上下文：强命中降级为弱命中，弱命中直接丢弃。
-                    clause = _clause_of(normalized, match.start())
-                    if _NEGATION_RE.search(clause):
+                    if _is_negated(normalized, match.start(), match.group(0)):
                         effective = (
                             RedlineSeverity.WEAK
                             if severity is RedlineSeverity.STRONG
@@ -255,6 +299,14 @@ def detect_redline(text: str) -> RedlineResult:
                         )
                     if effective is RedlineSeverity.NONE:
                         continue
+                    # Late in transit still warrants review, without inferring a handover.
+                    if (
+                        rule_id == "dnr_sv_aldrig_fatt"
+                        and not handover_reported
+                        and re.fullmatch(r"inte\s+kommit", match.group(0))
+                        and _SWEDISH_DELAY.search(normalized[match.start():match.start() + 180])
+                    ):
+                        effective = RedlineSeverity.WEAK
                     hits.append(
                         RedlineHit(
                             category=category,

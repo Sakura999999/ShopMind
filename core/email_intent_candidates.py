@@ -1,7 +1,12 @@
 """Multilingual examples for advisory email intent retrieval."""
 import asyncio
 from functools import lru_cache
+from math import isfinite
+from time import monotonic
 
+from core.email_intent_examples import SECONDARY_EXAMPLES
+from core.email_intent_routing import SEMANTIC_SOURCE, RoutingThresholds, secondary_routing_trace
+from core.intent_classify import PRIMARY_CATEGORIES, SECONDARY_BY_PRIMARY
 from core.intent_embedding import IntentEmbedding
 from core.intent_recognizer import IntentRecognizer, _cosine
 from core.performance import measure_stage
@@ -39,30 +44,76 @@ EXAMPLES = {
     ),
 }
 
+# Retain an out-of-scope control in the new index. It is used for the
+# compatible primary ranking and suppresses advice on possible non-requests.
+_SECONDARY_TEMPLATES = {**SECONDARY_EXAMPLES, "out_of_scope": EXAMPLES["out_of_scope"]}
+_LEGACY_TIMEOUT = 1.5
+# A cold semantic index requires multiple example batches before encoding the query.
+_SECONDARY_TIMEOUT = 3.0
+_SECONDARY_TIMEOUT_COOLDOWN = 60.0
 
-@lru_cache(maxsize=1)
-def _encoder():
+
+@lru_cache(maxsize=2)
+def _encoder(secondary=False):
     return IntentEmbedding()
 
 
-async def email_intent_candidates(text):
+async def email_intent_candidates(text, *, secondary=False, thresholds: RoutingThresholds | None = None, shadow_thresholds: RoutingThresholds | None = None):
     with measure_stage("email_embedding"):
+        encoder = _encoder(secondary)
+        local_embed = IntentRecognizer._local_embedding
         try:
-            groups, query, source = await asyncio.wait_for(
-                _encoder().vectors(text, EXAMPLES, IntentRecognizer._local_embedding),
-                timeout=1.5,
-            )
+            if secondary:
+                async with asyncio.timeout(_SECONDARY_TIMEOUT):
+                    groups, query, source = await encoder.vectors(text, _SECONDARY_TEMPLATES, local_embed)
+            else:
+                groups, query, source = await asyncio.wait_for(
+                    encoder.vectors(text, EXAMPLES, local_embed), timeout=_LEGACY_TIMEOUT
+                )
         except TimeoutError:
-            return {"source": "unavailable", "reason": "timeout", "candidates": []}
+            failure = {"source": "unavailable", "reason": "timeout", "candidates": []}
+            if secondary:
+                # A cancelled remote batch can already have been billed. Keep
+                # subsequent requests from immediately restarting a cold index.
+                encoder.retry_at = monotonic() + _SECONDARY_TIMEOUT_COOLDOWN
+                encoder.last_error = "timeout"
+                failure["secondary"] = secondary_status("timeout")
+            return failure
 
-        ranked = sorted(
-            ((category, max(_cosine(query, vector) for vector in vectors))
-             for category, vectors in groups.items()),
-            key=lambda result: result[1],
-            reverse=True,
-        )
-        return {
-            "source": source,
-            "candidates": [{"category": category, "score": round(score, 4)} for category, score in ranked[:2]],
-            "margin": round(ranked[0][1] - ranked[1][1], 4),
-        }
+        if secondary:
+            return _secondary_candidates(groups, query, source, thresholds=thresholds, shadow_thresholds=shadow_thresholds)
+        scores = {category: max(_cosine(query, vector) for vector in vectors) for category, vectors in groups.items()}
+        return _primary_trace(source, scores)
+
+
+def secondary_status(reason: str) -> dict:
+    return {**secondary_routing_trace("unavailable", []), "reason": reason}
+
+
+def _secondary_candidates(groups, query, source, *, thresholds=None, shadow_thresholds=None):
+    scores = {code: max(_cosine(query, vector) for vector in vectors) for code, vectors in groups.items()}
+    if not all(isfinite(score) for score in scores.values()):
+        raise ValueError("invalid_intent_score")
+    scope_score = scores.pop("out_of_scope")
+    primary_scores = {"out_of_scope": scope_score}
+    for category in PRIMARY_CATEGORIES:
+        eligible = SECONDARY_BY_PRIMARY[category].intersection(scores)
+        if eligible:
+            primary_scores[category] = max(scores[intent] for intent in eligible)
+    ranked = sorted(scores.items(), key=lambda result: result[1], reverse=True)
+    trace = _primary_trace(source, primary_scores)
+    trace["secondary"] = secondary_routing_trace(source, ranked, scope_score=scope_score, thresholds=thresholds)
+    if shadow_thresholds is not None and source == SEMANTIC_SOURCE:
+        # Reuse the unrounded ranking. Only the live decision can supply prompt hints.
+        shadow = secondary_routing_trace(source, ranked, scope_score=scope_score, thresholds=shadow_thresholds)
+        trace["secondary_shadow"] = {key: shadow[key] for key in ("thresholds", "rules", "reason")}
+    return trace
+
+
+def _primary_trace(source, scores):
+    ranked = sorted(scores.items(), key=lambda result: result[1], reverse=True)
+    return {
+        "source": source,
+        "candidates": [{"category": category, "score": round(score, 4)} for category, score in ranked[:2]],
+        "margin": round(ranked[0][1] - ranked[1][1], 4),
+    }

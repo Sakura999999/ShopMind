@@ -1,0 +1,705 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>客服邮件独立标注</title>
+<style>
+:root{--card:#fff;--line:#d8e8e5;--ink:#173331;--muted:#5f7b78;--teal:#0e7490;--deep:#0b5c70;--tint:#e8f5f3;--amber:#a15c07;--red:#b42318;--violet:#5b4bb7}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0}
+body{min-height:100vh;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);background:linear-gradient(180deg,#eaf5f3,#f7fbfa 340px)}
+button,input,select{font:inherit;color:inherit}
+.top{max-width:1480px;margin:0 auto;padding:20px 18px 12px;display:flex;justify-content:space-between;align-items:flex-end;gap:12px 20px;flex-wrap:wrap}
+h1{margin:0;font-size:19px;letter-spacing:.4px;font-weight:700;color:#0f3d3a}
+h1::before{content:"";display:inline-block;width:9px;height:9px;margin-right:8px;border-radius:3px;background:var(--teal);vertical-align:2px}
+.sub{margin:5px 0 0;font-size:12.5px;color:var(--muted)}
+.meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.pill{display:inline-flex;align-items:center;gap:4px;padding:4px 10px;border-radius:999px;background:var(--tint);color:#0f5f59;border:1px solid #cfe5e1;font-size:12px;font-weight:600;white-space:nowrap}
+.pill.ghost{background:#fff;font-weight:500;color:var(--muted)}
+.reviewer{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);white-space:nowrap}
+.reviewer input{width:112px;padding:6px 9px;border:1px solid #c9dedb;border-radius:8px;background:#fff;font-size:13px}
+.note{max-width:1480px;margin:0 auto;padding:0 18px;font-size:12.5px;color:#41625e}
+.note.history{margin-top:8px;color:var(--amber);font-size:14px;font-weight:700}
+[data-source="historical"] .meta .pill:first-child{background:#fdf2df;border-color:#f0d8af;color:var(--amber)}
+.layout{max-width:1480px;margin:12px auto 0;padding:0 18px 26px;display:grid;grid-template-columns:224px minmax(0,1fr) 396px;gap:14px;align-items:start}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;box-shadow:0 1px 2px rgba(15,61,58,.04),0 10px 26px rgba(15,61,58,.035)}
+.panel h2{margin:0;font-size:13px;font-weight:700;letter-spacing:.3px;color:#214743}
+.left{position:sticky;top:12px}
+.progress-text{font-size:13px;color:var(--muted)}
+.progress-text b{color:var(--ink);font-size:17px}
+.bar{height:6px;margin:8px 0 6px;border-radius:99px;background:#e5efed;overflow:hidden}
+.bar i{display:block;height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,#0e7490,#2ba39a);transition:width .25s ease}
+.hint{font-size:12px;color:var(--muted)}
+.filters{display:flex;flex-wrap:wrap;gap:5px;margin:10px 0}
+.filters button{border:1px solid #cfe2df;background:#fff;color:#28504c;border-radius:999px;padding:3px 8px;font-size:12px;cursor:pointer}
+.filters button b{font-weight:600;color:var(--teal);margin-left:1px}
+.filters button.on{background:var(--teal);border-color:var(--teal);color:#fff}
+.filters button.on b{color:#fff}
+.list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:5px;max-height:calc(100vh - 300px);overflow:auto}
+.item{width:100%;display:grid;grid-template-columns:26px minmax(0,1fr) auto;align-items:center;gap:7px;padding:6px 8px;border:1px solid transparent;border-radius:9px;background:transparent;text-align:left;cursor:pointer}
+.item:hover{background:#f2f9f8}
+.item.current{background:var(--tint);border-color:#bfe0db}
+.num{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:7px;background:#eef5f4;color:#51706c;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums}
+.item.current .num{background:var(--teal);color:#fff}
+.rid{font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.badge{display:inline-flex;align-items:center;padding:1px 7px;border-radius:99px;font-size:11px;font-weight:600;white-space:nowrap;background:#eef3f2;color:#687f7c}
+.badge.ok{background:#e3f5ef;color:#0c6b5d}
+.badge.warn{background:#fdf2df;color:var(--amber)}
+.badge.second{background:#eeebfb;color:var(--violet)}
+.empty-list{padding:14px 4px;font-size:12px;color:var(--muted);text-align:center}
+.mail-head,.form-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:8px}
+.mail-sub{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.mail-sub .id{font-size:12.5px;font-weight:700;color:#28504c;letter-spacing:.3px}
+.body{white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px;line-height:1.8;color:#1c3634;background:#fbfdfd;border:1px solid #e2eeec;border-radius:10px;padding:16px;min-height:240px;max-height:calc(100vh - 248px);overflow:auto;user-select:text}
+fieldset{border:0;margin:0;padding:0;min-width:0}
+.field+.field{margin-top:11px}
+legend{padding:0;margin-bottom:5px;font-size:12.5px;font-weight:700;color:#214743}
+legend .hint{font-weight:400;margin-left:4px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{position:relative;cursor:pointer}
+.chip input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+.chip span{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:5px 11px;border:1px solid #cfe2df;border-radius:9px;background:#fff;font-size:13px;line-height:1.2;color:#28504c;transition:.15s}
+.chip input:checked+span{background:var(--teal);border-color:var(--teal);color:#fff;font-weight:600}
+.chip input:focus-visible+span{outline:2px solid #7cc4cf;outline-offset:2px}
+.chip input:disabled+span{opacity:.45;cursor:not-allowed}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.stack{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
+select{width:100%;padding:7px 8px;border:1px solid #c9dedb;border-radius:8px;background:#fff;font-size:13px;color:var(--ink)}
+select:disabled{background:#f4f8f7;color:#93a8a5}
+.intent-head{margin:10px 0 3px;font-size:12px;font-weight:600;color:#41625e}
+.intent-head .hint{font-weight:400;margin-left:4px}
+.intent{display:grid;grid-template-columns:minmax(0,1fr) 116px 26px;gap:6px;align-items:center;padding:5px 0;border-bottom:1px dashed #e4efed}
+.intent .code{display:flex;align-items:center;gap:6px;min-width:0;font-size:13px;font-weight:600;overflow-wrap:anywhere}
+.tag{flex:0 0 auto;padding:1px 6px;border-radius:5px;background:var(--tint);color:#0f5f59;font-size:10.5px;font-weight:600;white-space:nowrap}
+.tag.muted{background:#f0f4f3;color:var(--muted);font-weight:400}
+.intent select{padding:6px 6px;font-size:12.5px}
+.rm{width:26px;height:28px;border:0;border-radius:7px;background:transparent;color:#7b9692;font-size:17px;line-height:1;cursor:pointer}
+.rm:hover{background:#fdeceb;color:var(--red)}
+.add-intent{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;margin-top:8px}
+.add-intent select{padding:6px 8px;font-size:12.5px}
+.btn{border:1px solid #bfd9d5;background:#fff;color:#0f5f59;border-radius:9px;padding:7px 12px;font-size:13px;font-weight:600;cursor:pointer}
+.btn:hover{background:#f1faf8}
+.btn.primary{background:var(--teal);border-color:var(--teal);color:#fff}
+.btn.primary:hover{background:var(--deep)}
+.btn:disabled,.filters button:disabled{opacity:.45;cursor:not-allowed}
+.checks{display:flex;flex-direction:column;gap:2px}
+.check{display:flex;align-items:center;gap:7px;padding:3px 0;font-size:13px;cursor:pointer}
+.check input,.second input{width:15px;height:15px;margin:0;accent-color:var(--teal)}
+.check:has(input:disabled){color:#93a8a5;cursor:not-allowed}
+.second{display:flex;align-items:center;gap:8px;margin-top:12px;padding:8px 10px;border:1px solid #e2eeec;border-radius:9px;background:#f7fbfa;font-size:13px;cursor:pointer}
+.msg{min-height:18px;margin:8px 0 0;font-size:12.5px;color:var(--muted)}
+.msg.error,.io-msg.error{color:var(--red)}
+.msg.ok,.io-msg.ok{color:#0c6b5d}
+.actions{display:flex;align-items:center;gap:10px;margin-top:8px}
+.actions .btn.primary{flex:1;padding:10px 14px;font-size:14px}
+.io{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:12px;padding-top:12px;border-top:1px solid #e2eeec}
+.io-msg{flex-basis:100%;min-height:18px;font-size:12px;color:var(--muted)}
+.empty{padding:26px 14px;border:1px dashed #b9d7d2;border-radius:11px;background:#f7fbfa;text-align:center;color:var(--muted)}
+.empty strong{display:block;margin-bottom:4px;font-size:15px;color:#28504c}
+.empty span{font-size:12.5px}
+@media (max-width:1080px){.layout{grid-template-columns:200px minmax(0,1fr)}.form{grid-column:1/-1}.left{position:static}.list{max-height:320px}}
+@media (max-width:720px){.top{padding:14px 12px 8px}.note{padding:0 12px}.layout{grid-template-columns:minmax(0,1fr);padding:0 12px 20px;gap:10px}.form{grid-column:auto}.left .list{flex-direction:row;max-height:none;overflow-x:auto;padding:2px 2px 6px}.left .list li{flex:0 0 auto}.left .item{grid-template-columns:24px auto auto;gap:5px}.left .filters{flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px}.left .filters button{flex:0 0 auto}.body{min-height:160px;max-height:46vh;font-size:14.5px}.reviewer input{width:100px}}
+</style>
+</head>
+<body data-source="synthetic">
+<header class="top">
+  <div>
+    <h1>客服邮件独立标注</h1>
+    <p class="sub">独立标注先于预测 · 可随时下载进度 · 不写入浏览器本地存储</p>
+  </div>
+  <div class="meta">
+    <span class="pill">数据来源 <span id="sourceBadge">合成演练</span></span>
+    <span class="pill ghost">批次 <span id="batchBadge">—</span></span>
+    <label class="reviewer">匿名代号<input id="reviewer" autocomplete="off" maxlength="32" placeholder="如 A-07"></label>
+  </div>
+</header>
+<p class="note">请仅依据邮件正文独立判断，标注先于预测；本页不展示预测或历史记录。进度只保存在当前页面内存，刷新或关闭前请导出。</p>
+<p id="historyNote" class="note history" hidden>历史样本仅供诊断，不计入独立验收。</p>
+<main class="layout">
+  <aside class="panel left">
+    <div class="progress-text"><b id="savedCount">0</b> / <span id="totalCount">0</span> 已保存</div>
+    <div class="bar"><i id="bar"></i></div>
+    <div id="extraCounts" class="hint">等待新样本</div>
+    <div id="filter" class="filters" role="group" aria-label="按状态筛选">
+      <button type="button" data-filter="all">全部 <b>0</b></button>
+      <button type="button" data-filter="unlabeled">未标注 <b>0</b></button>
+      <button type="button" data-filter="draft">草稿 <b>0</b></button>
+      <button type="button" data-filter="saved">已存 <b>0</b></button>
+      <button type="button" data-filter="second">待二审 <b>0</b></button>
+    </div>
+    <ol id="list" class="list"></ol>
+  </aside>
+  <section class="panel mail">
+    <div class="mail-head"><h2>邮件正文</h2><span id="mailNo" class="hint"></span></div>
+    <div class="mail-sub"><span id="mailId" class="id"></span><span id="mailFlags"></span></div>
+    <div id="body" class="body"></div>
+  </section>
+  <section class="panel form">
+    <div class="form-head"><h2>审阅表单</h2><span class="hint">逐项手动选择，无默认值</span></div>
+    <div id="empty" class="empty" hidden><strong>等待新样本</strong><span>请重新生成含有新样本的标注页，再打开本地文件。</span></div>
+    <form id="labelForm" novalidate hidden>
+      <fieldset class="field">
+        <legend>邮件类型 <span class="hint">必选</span></legend>
+        <div class="chips">
+          <label class="chip"><input type="radio" name="kind" id="kind-customer" value="customer"><span>客户</span></label>
+          <label class="chip"><input type="radio" name="kind" id="kind-other" value="other"><span>其他</span></label>
+          <label class="chip"><input type="radio" name="kind" id="kind-uncertain" value="uncertain"><span>不确定</span></label>
+        </div>
+      </fieldset>
+      <fieldset class="field">
+        <legend>邮件语言 <span class="hint">必选</span></legend>
+        <div class="chips">
+          <label class="chip"><input type="radio" name="language" id="lang-en" value="en"><span>English</span></label>
+          <label class="chip"><input type="radio" name="language" id="lang-sv" value="sv"><span>Svenska</span></label>
+          <label class="chip"><input type="radio" name="language" id="lang-es" value="es"><span>Español</span></label>
+          <label class="chip"><input type="radio" name="language" id="lang-zh" value="zh"><span>中文</span></label>
+          <label class="chip"><input type="radio" name="language" id="lang-other" value="other"><span>其他</span></label>
+        </div>
+      </fieldset>
+      <fieldset class="field">
+        <legend>是否存在 P0 风险 <span class="hint">必选</span></legend>
+        <div class="chips">
+          <label class="chip"><input type="radio" name="risk" id="risk-true" value="true"><span>是（P0）</span></label>
+          <label class="chip"><input type="radio" name="risk" id="risk-false" value="false"><span>否</span></label>
+        </div>
+      </fieldset>
+      <div id="customerOnly" hidden>
+        <fieldset class="field">
+          <legend>首选分类 <span class="hint">仅客户邮件</span></legend>
+          <div class="row2">
+            <label class="stack">一级分类<select id="primary"></select></label>
+            <label class="stack">首选二级<select id="secondary" disabled></select></label>
+          </div>
+          <div class="intent-head">当前意图与角色 <span class="hint">最多 10 项，逐项手选角色。「其他」单独使用</span></div>
+          <div id="intentList"></div>
+          <div class="add-intent">
+            <select id="addIntent" aria-label="添加其他当前意图" disabled></select>
+            <button type="button" id="addIntentBtn" class="btn" disabled>添加意图</button>
+          </div>
+        </fieldset>
+        <fieldset class="field">
+          <legend>条件备选 <span class="hint">可选，可多选；不能与当前意图重复</span></legend>
+          <div id="conditional" class="checks"></div>
+        </fieldset>
+      </div>
+      <label class="second"><input type="checkbox" id="needsSecond"><span>存疑，需人工二审 <span class="hint">另行人工复核，本页不做判断</span></span></label>
+      <div id="formMsg" class="msg" role="status" aria-live="polite"></div>
+      <div class="actions"><button type="submit" id="saveNext" class="btn primary">保存下一封</button></div>
+    </form>
+    <div class="io">
+      <button type="button" id="exportBtn" class="btn">导出进度</button>
+      <button type="button" id="importBtn" class="btn">导入继续</button>
+      <input type="file" id="importFile" accept=".json,application/json" hidden>
+      <span id="ioMsg" class="io-msg" role="status" aria-live="polite"></span>
+    </div>
+  </section>
+</main>
+<script id="dataset" type="application/json">__DATA__</script>
+<script id="app">
+(() => {
+  "use strict";
+
+  const byId = id => document.getElementById(id);
+  const form = byId("labelForm");
+  const reviewer = byId("reviewer");
+  const primary = byId("primary");
+  const secondary = byId("secondary");
+  const addIntent = byId("addIntent");
+  const addIntentBtn = byId("addIntentBtn");
+  const needsSecond = byId("needsSecond");
+  const sourceNames = {
+    synthetic: "合成演练",
+    historical: "历史样本 · 仅供诊断",
+    natural: "自然新样本",
+    challenge: "挑战样本",
+  };
+  const roleNames = { request: "请求", cause: "原因", risk: "风险", unknown: "不明确" };
+  const kinds = ["customer", "other", "uncertain"];
+  const languages = ["en", "sv", "es", "zh", "other"];
+  const conditionalCodes = ["refund_request", "exchange", "return_instructions"];
+  const labelFields = ["id", "kind", "language", "risk", "primary", "secondary", "roles", "conditional", "needs_second"];
+  const reviewerPattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]*(?![\s\S])/;
+  const maxIntents = 10;
+  const raw = byId("dataset").textContent.trim();
+  let data = { batch: "", source: "synthetic", catalog: {}, rows: [] };
+  let invalidDataset = false;
+  if (raw && !raw.startsWith("_")) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed.batch !== "string" || !Object.hasOwn(sourceNames, parsed.source)
+        || !parsed.catalog || !Array.isArray(parsed.rows)) {
+        throw new Error();
+      }
+      data = parsed;
+    } catch {
+      invalidDataset = true;
+    }
+  }
+
+  const { batch, source, catalog, rows } = data;
+  const rowIndex = new Map(rows.map((row, index) => [row.id, index]));
+  const codes = new Map();
+  for (const [category, { codes: categoryCodes }] of Object.entries(catalog)) {
+    for (const [code, name] of Object.entries(categoryCodes)) {
+      if (!codes.has(code)) codes.set(code, { category, name });
+    }
+  }
+  const saved = new Map();
+  const drafts = new Map();
+  let filter = "all";
+  let current = rows[0]?.id ?? null;
+  let editing;
+  let lastExport = "";
+
+  function blank(id) {
+    return {
+      id, kind: null, language: null, risk: null, primary: null, secondary: null,
+      roles: {}, conditional: [], needs_second: false,
+    };
+  }
+
+  function canonical(label) {
+    const roles = Object.fromEntries(
+      Object.keys(label.roles).sort().map(code => [code, label.roles[code]])
+    );
+    return { ...label, roles, conditional: [...label.conditional].sort() };
+  }
+
+  const sameLabel = (a, b) => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
+
+  function make(tag, label, className) {
+    const element = document.createElement(tag);
+    if (label !== undefined) element.textContent = label;
+    if (className) element.className = className;
+    return element;
+  }
+
+  function showMessage(id, message = "", status = "") {
+    const element = byId(id);
+    element.textContent = message;
+    element.classList.toggle("error", status === "error");
+    element.classList.toggle("ok", status === "ok");
+  }
+
+  function option(value, label, disabled = false) {
+    const element = make("option", label);
+    element.value = value;
+    element.disabled = disabled;
+    return element;
+  }
+
+  function loadDropdown(select, placeholder, items, value) {
+    select.replaceChildren(option("", placeholder), ...items);
+    select.value = value ?? "";
+  }
+
+  function secondRequired(label) {
+    return Boolean(label && (label.needs_second || label.kind === "uncertain"));
+  }
+
+  function matches(id, mode) {
+    if (mode === "all") return true;
+    if (mode === "draft") return drafts.has(id);
+    if (mode === "saved") return saved.has(id);
+    if (mode === "second") return secondRequired(drafts.get(id) ?? saved.get(id));
+    return !saved.has(id) && !drafts.has(id);
+  }
+
+  function renderSidebar() {
+    byId("savedCount").textContent = saved.size;
+    byId("totalCount").textContent = rows.length;
+    byId("bar").style.width = rows.length ? `${saved.size / rows.length * 100}%` : "0%";
+    byId("extraCounts").textContent = rows.length
+      ? `${drafts.size} 封有未保存草稿`
+      : "等待新样本";
+    for (const button of byId("filter").querySelectorAll("button")) {
+      const mode = button.dataset.filter;
+      button.querySelector("b").textContent = rows.filter(row => matches(row.id, mode)).length;
+      button.classList.toggle("on", filter === mode);
+      button.setAttribute("aria-pressed", String(filter === mode));
+      button.disabled = !rows.length;
+    }
+
+    const list = byId("list");
+    const visible = rows.filter(row => matches(row.id, filter));
+    const items = visible.map(({ id }) => {
+      const item = make("li");
+      const button = make("button", undefined, "item");
+      const label = drafts.get(id) ?? saved.get(id);
+      button.type = "button";
+      if (id === current) {
+        button.classList.add("current");
+        button.setAttribute("aria-current", "true");
+      }
+      const badge = drafts.has(id) ? make("span", "草稿", "badge warn")
+        : secondRequired(label) ? make("span", "二审", "badge second")
+        : label ? make("span", "已存", "badge ok")
+        : make("span", "待标", "badge");
+      button.append(make("span", String(rowIndex.get(id) + 1), "num"), make("span", id, "rid"), badge);
+      button.addEventListener("click", () => {
+        if (id !== current) openRow(id);
+      });
+      item.append(button);
+      return item;
+    });
+    list.replaceChildren(...items);
+    if (!items.length) {
+      list.append(make("li", rows.length ? "此筛选下没有邮件" : "暂无可标注邮件", "empty-list"));
+    }
+    byId("exportBtn").disabled = !saved.size;
+    byId("importBtn").disabled = !rows.length;
+  }
+
+  function renderClassification() {
+    const isCustomer = editing.kind === "customer";
+    byId("customerOnly").hidden = !isCustomer;
+    if (!isCustomer) return;
+
+    primary.value = editing.primary ?? "";
+    secondary.disabled = !editing.primary;
+    const secondaryCodes = editing.primary ? Object.entries(catalog[editing.primary].codes) : [];
+    const hasOtherIntent = Object.keys(editing.roles).some(code => code !== editing.secondary);
+    loadDropdown(secondary, "请选择二级分类", secondaryCodes.map(([code, name]) => option(
+      code, name, editing.conditional.includes(code) || (code === "other" && (hasOtherIntent || editing.conditional.length > 0))
+    )), editing.secondary);
+
+    const intentList = byId("intentList");
+    const selectedCodes = Object.keys(editing.roles);
+    if (editing.secondary) {
+      selectedCodes.splice(selectedCodes.indexOf(editing.secondary), 1);
+      selectedCodes.unshift(editing.secondary);
+    }
+    intentList.replaceChildren(...selectedCodes.map(code => {
+      const { category, name } = codes.get(code);
+      const isPreferred = code === editing.secondary;
+      const row = make("div", undefined, "intent");
+      const text = make("span", undefined, "code");
+      const tag = isPreferred ? "首选" : catalog[category].label;
+      text.append(make("span", name), make("span", tag, isPreferred ? "tag" : "tag muted"));
+      const role = make("select");
+      role.setAttribute("aria-label", `${name}的角色`);
+      loadDropdown(role, "请选择角色", Object.entries(roleNames).map(([value, label]) => option(value, label)), editing.roles[code]);
+      role.addEventListener("change", () => {
+        editing.roles[code] = role.value;
+        keepDraft();
+      });
+      row.append(text, role);
+      if (!isPreferred) {
+        const remove = make("button", "×", "rm");
+        remove.type = "button";
+        remove.setAttribute("aria-label", `移除${name}`);
+        remove.addEventListener("click", () => {
+          delete editing.roles[code];
+          renderClassification();
+          keepDraft();
+          addIntent.focus();
+        });
+        row.append(remove);
+      }
+      return row;
+    }));
+    if (!selectedCodes.length) intentList.append(make("span", "请选择首选二级分类。", "hint"));
+
+    const available = new Map();
+    if (editing.secondary && editing.secondary !== "other" && selectedCodes.length < maxIntents) {
+      for (const [code, { category, name }] of codes) {
+        if (code === "other" || Object.hasOwn(editing.roles, code) || editing.conditional.includes(code)) continue;
+        if (!available.has(category)) available.set(category, []);
+        available.get(category).push(option(code, name));
+      }
+    }
+    const groups = [...available].map(([category, items]) => {
+      const group = make("optgroup");
+      group.label = catalog[category].label;
+      group.append(...items);
+      return group;
+    });
+    const addHint = selectedCodes.length >= maxIntents ? "已达 10 项上限" : "选择要添加的意图";
+    loadDropdown(addIntent, addHint, groups, "");
+    addIntent.disabled = !groups.length;
+    addIntentBtn.disabled = true;
+
+    for (const input of byId("conditional").querySelectorAll("input")) {
+      input.checked = editing.conditional.includes(input.value);
+      input.disabled = Object.hasOwn(editing.roles, "other") || Object.hasOwn(editing.roles, input.value);
+    }
+  }
+
+  function renderSecond() {
+    needsSecond.checked = secondRequired(editing);
+    needsSecond.disabled = editing.kind === "uncertain";
+  }
+
+  function openRow(id, message = "") {
+    current = id;
+    const index = rowIndex.get(id);
+    const row = rows[index];
+    const mailBody = byId("body");
+    mailBody.textContent = row?.body ?? "";
+    mailBody.hidden = !row;
+    mailBody.scrollTop = 0;
+    byId("mailNo").textContent = row ? `${index + 1} / ${rows.length}` : "";
+    byId("mailId").textContent = row?.id ?? "";
+    byId("empty").hidden = Boolean(row);
+    byId("empty").querySelector("strong").textContent = invalidDataset
+      ? "样本无法读取"
+      : rows.length ? "此筛选下没有邮件" : "等待新样本";
+    byId("empty").querySelector("span").textContent = invalidDataset
+      ? "请重新生成标注页。"
+      : rows.length ? "可切换筛选条件继续审阅。" : "请重新生成含有新样本的标注页，再打开本地文件。";
+    form.hidden = !row;
+    if (row) {
+      editing = canonical(drafts.get(id) ?? saved.get(id) ?? blank(id));
+      for (const input of form.querySelectorAll("input[type=radio]")) {
+        input.checked = String(editing[input.name]) === input.value;
+      }
+      renderClassification();
+      renderSecond();
+    }
+    renderSidebar();
+    showMessage("formMsg", message, message ? "ok" : "");
+  }
+
+  function keepDraft() {
+    const original = saved.get(current) ?? blank(current);
+    if (sameLabel(editing, original)) drafts.delete(current);
+    else drafts.set(current, canonical(editing));
+    showMessage("formMsg");
+    renderSidebar();
+  }
+
+  function changeSecondary(code) {
+    if (editing.secondary && editing.secondary !== code) delete editing.roles[editing.secondary];
+    editing.secondary = code || null;
+    if (code && !Object.hasOwn(editing.roles, code)) editing.roles[code] = "";
+    renderClassification();
+    keepDraft();
+  }
+
+  function validationMessage(label) {
+    if (!kinds.includes(label.kind)) return "请选择邮件类型。";
+    if (!languages.includes(label.language)) return "请选择邮件语言。";
+    if (typeof label.risk !== "boolean") return "请判断是否存在 P0 风险。";
+    if (typeof label.needs_second !== "boolean") return "请选择有效的二审状态。";
+    if (!label.roles || typeof label.roles !== "object" || Array.isArray(label.roles) || !Array.isArray(label.conditional)) {
+      return "意图或条件备选格式无效。";
+    }
+    const selected = Object.keys(label.roles);
+    if (label.kind !== "customer") {
+      return label.primary === null && label.secondary === null && !selected.length && !label.conditional.length
+        ? "" : "其他或不确定的邮件不能填写客户分类。";
+    }
+    if (typeof label.primary !== "string" || typeof label.secondary !== "string"
+      || !Object.hasOwn(catalog, label.primary) || !Object.hasOwn(catalog[label.primary].codes, label.secondary)) {
+      return "请选择对应的一级分类和首选二级分类。";
+    }
+    if (!selected.includes(label.secondary) || selected.length > maxIntents
+      || selected.some(code => !codes.has(code) || typeof label.roles[code] !== "string" || !Object.hasOwn(roleNames, label.roles[code]))) {
+      return "请为首选及其他当前意图逐项选择角色，最多 10 项。";
+    }
+    if (new Set(label.conditional).size !== label.conditional.length
+      || label.conditional.some(code => !conditionalCodes.includes(code) || selected.includes(code))) {
+      return "条件备选不可重复，也不能与当前意图重合。";
+    }
+    if (selected.includes("other") && (selected.length > 1 || label.conditional.length)) {
+      return "意图「其他」只能单独使用。";
+    }
+    return "";
+  }
+
+  function submission() {
+    const labels = rows.filter(row => saved.has(row.id)).map(row => saved.get(row.id));
+    return { batch, reviewer: reviewer.value.trim(), labels };
+  }
+
+  function hasFields(value, fields) {
+    return value && typeof value === "object" && !Array.isArray(value)
+      && Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key));
+  }
+
+  function readSubmission(imported) {
+    if (!hasFields(imported, ["batch", "reviewer", "labels"]) || !Array.isArray(imported.labels)) {
+      throw new Error("文件格式无效，请选择本页导出的进度文件。");
+    }
+    if (imported.batch !== batch) throw new Error("文件批次与本页不一致。");
+    if (typeof imported.reviewer !== "string" || !reviewerPattern.test(imported.reviewer)) {
+      throw new Error("文件中的匿名代号无效。");
+    }
+    if (reviewer.value.trim() && reviewer.value.trim() !== imported.reviewer) {
+      throw new Error("文件中的匿名代号与当前填写的代号不一致。");
+    }
+
+    const labels = new Map();
+    for (const label of imported.labels) {
+      if (!hasFields(label, labelFields) || !rowIndex.has(label.id) || labels.has(label.id) || validationMessage(label)) {
+        throw new Error("文件含无效、重复或不属于本批次的标注。");
+      }
+      const normalized = canonical({
+        ...Object.fromEntries(labelFields.map(field => [field, label[field]])),
+        needs_second: secondRequired(label),
+      });
+      if (saved.has(label.id) && !sameLabel(saved.get(label.id), normalized)) {
+        throw new Error("导入文件与当前已保存的标注有冲突，当前进度已保留。");
+      }
+      if (drafts.has(label.id) && !saved.has(label.id) && !sameLabel(drafts.get(label.id), normalized)) {
+        throw new Error("导入文件与当前未保存的草稿有冲突，当前进度已保留。");
+      }
+      labels.set(label.id, normalized);
+    }
+    return labels;
+  }
+
+  document.body.dataset.source = source;
+  byId("sourceBadge").textContent = sourceNames[source] ?? "—";
+  byId("batchBadge").textContent = batch.slice(0, 12) || "—";
+  byId("batchBadge").title = batch;
+  byId("historyNote").hidden = source !== "historical";
+  loadDropdown(primary, "请选择一级分类", Object.entries(catalog).map(
+    ([code, { label }]) => option(code, label)
+  ), "");
+  for (const code of conditionalCodes) {
+    const wrapper = make("label", undefined, "check");
+    const input = make("input");
+    input.type = "checkbox";
+    input.value = code;
+    wrapper.append(input, make("span", codes.get(code)?.name ?? code));
+    byId("conditional").append(wrapper);
+    input.addEventListener("change", () => {
+      if (input.checked) editing.conditional.push(code);
+      else editing.conditional = editing.conditional.filter(item => item !== code);
+      renderClassification();
+      keepDraft();
+    });
+  }
+
+  byId("filter").addEventListener("click", event => {
+    const button = event.target.closest("button[data-filter]");
+    if (!button) return;
+    filter = button.dataset.filter;
+    if (current !== null && matches(current, filter)) {
+      renderSidebar();
+    } else {
+      openRow(rows.find(row => matches(row.id, filter))?.id ?? null);
+    }
+    byId("filter").querySelector(`[data-filter="${filter}"]`).focus();
+  });
+  for (const input of form.querySelectorAll("input[type=radio]")) {
+    input.addEventListener("change", () => {
+      editing[input.name] = input.name === "risk" ? input.value === "true" : input.value;
+      renderClassification();
+      renderSecond();
+      keepDraft();
+    });
+  }
+  primary.addEventListener("change", () => {
+    editing.primary = primary.value || null;
+    changeSecondary(editing.primary && Object.hasOwn(catalog[editing.primary].codes, editing.secondary) ? editing.secondary : "");
+  });
+  secondary.addEventListener("change", () => changeSecondary(secondary.value));
+  addIntent.addEventListener("change", () => {
+    addIntentBtn.disabled = !addIntent.value;
+  });
+  addIntentBtn.addEventListener("click", () => {
+    const code = addIntent.value;
+    if (!code) return;
+    editing.roles[code] = "";
+    renderClassification();
+    keepDraft();
+    byId("intentList").lastElementChild.querySelector("select").focus();
+  });
+  needsSecond.addEventListener("change", () => {
+    editing.needs_second = needsSecond.checked;
+    keepDraft();
+  });
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    if (current === null) return;
+    const label = canonical({
+      ...(editing.kind === "customer" ? editing : {
+        ...blank(current), kind: editing.kind, language: editing.language, risk: editing.risk,
+      }),
+      needs_second: secondRequired(editing),
+    });
+    const message = validationMessage(label);
+    if (message) {
+      showMessage("formMsg", message, "error");
+      return;
+    }
+    const index = rowIndex.get(current);
+    saved.set(current, label);
+    drafts.delete(current);
+    const next = rows.slice(index + 1).find(row => matches(row.id, filter));
+    const remaining = rows.find(row => row.id !== current && matches(row.id, filter)
+      && (!saved.has(row.id) || drafts.has(row.id)));
+    openRow(next?.id ?? remaining?.id ?? current, `已保存 ${label.id}。`);
+  });
+
+  byId("exportBtn").addEventListener("click", () => {
+    const data = submission();
+    if (!reviewerPattern.test(data.reviewer)) {
+      showMessage("ioMsg", "请填写匿名代号，可用英文字母、数字、下划线，首字符之后也可用点和连字符。", "error");
+      reviewer.focus();
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2) + "\n"], {
+      type: "application/json",
+    }));
+    const link = make("a");
+    link.href = url;
+    link.download = "r3-labels.json";
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    lastExport = JSON.stringify(data);
+    const draftNote = drafts.size ? `另有 ${drafts.size} 封未保存的草稿仍留在本页，未写入文件。` : "";
+    showMessage("ioMsg", `已导出 ${data.labels.length} 封已保存标注。${draftNote}`, "ok");
+  });
+
+  const importFile = byId("importFile");
+  byId("importBtn").addEventListener("click", () => importFile.click());
+  importFile.addEventListener("change", async () => {
+    const file = importFile.files[0];
+    importFile.value = "";
+    if (!file) return;
+    let imported;
+    try {
+      imported = JSON.parse(await file.text());
+    } catch {
+      showMessage("ioMsg", "无法读取 JSON 进度文件。", "error");
+      return;
+    }
+    let labels;
+    try {
+      labels = readSubmission(imported);
+    } catch (error) {
+      showMessage("ioMsg", error.message, "error");
+      return;
+    }
+    const firstUnfinished = current === null || (!drafts.has(current) && !saved.has(current));
+    reviewer.value = imported.reviewer;
+    for (const [id, label] of labels) {
+      saved.set(id, label);
+      if (drafts.has(id) && sameLabel(drafts.get(id), label)) drafts.delete(id);
+    }
+    if (labels.size === saved.size) lastExport = JSON.stringify(submission());
+    const next = firstUnfinished ? rows.find(row => matches(row.id, filter) && !saved.has(row.id)) : null;
+    openRow(next?.id ?? current ?? rows.find(row => matches(row.id, filter))?.id ?? null);
+    showMessage("ioMsg", `已导入 ${labels.size} 封标注。`, "ok");
+  });
+
+  window.addEventListener("beforeunload", event => {
+    if (drafts.size || (saved.size && JSON.stringify(submission()) !== lastExport)) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
+
+  openRow(current);
+})();
+</script>
+</body>
+</html>

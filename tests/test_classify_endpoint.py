@@ -5,6 +5,7 @@
 """
 import asyncio
 import json
+import os
 import pathlib
 import re
 import uuid
@@ -16,17 +17,20 @@ import pytest
 import pytest_asyncio
 
 import api.main as api
+import core.intent_classify as intent_classify
 from core.intent_classify import (
+    HIGH_RISK_INTENTS,
+    P1_INTENTS,
     PRIMARY_CATEGORIES,
     SECONDARY_BY_PRIMARY,
     SECONDARY_INTENTS,
     TIER_BY_CATEGORY,
     ClassifySchemaError,
-    ClassifyTimeout,
-    ClassifyUnavailable,
     build_prompt,
     classify,
+    classifier_version,
     parse_classification,
+    resolve_priority,
 )
 
 
@@ -366,6 +370,33 @@ async def test_out_of_scope_accepted_with_lowest_tier(http_client):
 
 
 @pytest.mark.asyncio
+async def test_out_of_scope_with_legacy_high_risk_secondary_downgrades_to_needs_review(http_client):
+    """out_of_scope/other 与旧字段高危意图冲突时必须升级人工并保留 P0 红线。"""
+    http, client = http_client
+    client.messages.create.return_value = text_response(
+        classification(
+            primary_category="out_of_scope",
+            intents=["other"],
+            secondary_intent="duplicate_charge",
+            sub_tags=["charged twice"],
+            confidence=0.75,
+        )
+    )
+
+    response = await http.post("/intent/classify", json={"text": "Please see the note below."})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["primary_category"] == "needs_review"
+    assert body["intents"] == ["other"]
+    assert body["secondary_intent"] == "other"
+    assert body["red_line"] is True
+    assert "intent:duplicate_charge" in body["red_line_reasons"]
+    assert body["suggested_tier"] == "t0"
+    assert body["priority_level"] == "p0"
+
+
+@pytest.mark.asyncio
 async def test_needs_review_accepted_with_t1_tier(http_client):
     """无法判断时用 needs_review：需要人工但不紧急（t1）。"""
     http, client = http_client
@@ -401,8 +432,11 @@ async def test_incompatible_primary_secondary_downgrades_to_needs_review(http_cl
     body = response.json()
     assert body["primary_category"] == "needs_review"
     assert body["secondary_intent"] == "other"
-    # 降级后按 needs_review 的冻结映射算分级，不沿用 logistics 的 t1 语义。
-    assert body["suggested_tier"] == "t1"
+    # 组合虽降级为 needs_review，但 bank_dispute 属于高风险意图，风险证据与 P0/t0 必须保留。
+    assert body["red_line"] is True
+    assert "intent:bank_dispute" in body["red_line_reasons"]
+    assert body["suggested_tier"] == "t0"
+    assert body["priority_level"] == "p0"
 
 
 @pytest.mark.asyncio
@@ -442,6 +476,7 @@ def test_escape_hatch_categories_only_allow_other():
 
     assert result == {
         "primary_category": "needs_review",
+        "intents": ["other"],
         "secondary_intent": "other",
         "sub_tags": [],
         "language": "und",
@@ -450,12 +485,13 @@ def test_escape_hatch_categories_only_allow_other():
     }
 
 
-def test_missing_secondary_keeps_the_primary_category():
-    """二级意图缺失不是矛盾：一级类别仍是对主诉的判断，不该被降级。"""
+def test_empty_intents_for_business_category_downgrades_to_needs_review():
+    """业务类别缺少任何二级意图时必须降级为 needs_review/other。"""
     result = parse_classification(json.dumps({"primary_category": "logistics", "confidence": 0.9}))
 
-    assert result["primary_category"] == "logistics"
-    assert result["secondary_intent"] is None
+    assert result["primary_category"] == "needs_review"
+    assert result["intents"] == ["other"]
+    assert result["secondary_intent"] == "other"
 
 
 def test_combination_table_covers_every_category():
@@ -467,14 +503,270 @@ def test_combination_table_covers_every_category():
         assert "other" in allowed, category
 
 
-def test_prompt_documents_the_new_categories():
-    """提示词必须给出两个新类别的定义，否则模型无从选择它们。"""
+def test_prompt_documents_escape_hatch_categories():
     prompt = build_prompt("Thanks!", "Re: your order", "en")
 
-    assert "6 个一级类别" in prompt
     assert "out_of_scope" in prompt
     assert "needs_review" in prompt
     assert "与客服诉求无关" in prompt
+
+
+def test_secondary_intent_mappings_and_priorities():
+    expected_version = (
+        "email-intent-v5.1"
+        if os.getenv("SHOPMIND_EMAIL_PROMPT_V51", "").strip().lower() == "true"
+        else "email-intent-v5"
+    )
+    assert intent_classify.CLASSIFIER_VERSION == expected_version
+    assert len(SECONDARY_INTENTS) == len(set(SECONDARY_INTENTS))
+
+    mapped = {
+        "payment_dispute": {"duplicate_charge"},
+        "returns_refund": {"return_instructions", "return_shipping_fee", "refund_request"},
+        "logistics": {"tracking_request", "delivery_estimate", "shipping_coverage", "missing_item"},
+        "complaint_experience": {"unresolved_issue"},
+    }
+    for category, codes in mapped.items():
+        assert codes <= SECONDARY_BY_PRIMARY[category]
+
+    assert "duplicate_charge" in HIGH_RISK_INTENTS
+    assert resolve_priority(["payment_dispute"], ["duplicate_charge"], False) == "p0"
+    for category, codes in mapped.items():
+        for code in codes - {"duplicate_charge", "unresolved_issue"}:
+            assert code in P1_INTENTS
+            assert resolve_priority([category], [code], False) == "p1"
+    assert "unresolved_issue" not in P1_INTENTS
+    assert resolve_priority(["complaint_experience"], ["unresolved_issue"], False) == "p2"
+
+
+def test_prompt_groups_secondary_intents_by_category_deterministically():
+    prompt = build_prompt("I need help with my order", "Order", "en")
+
+    assert prompt == build_prompt("I need help with my order", "Order", "en")
+    for category in PRIMARY_CATEGORIES:
+        line = next(
+            (line for line in prompt.splitlines() if line.startswith(f"  {category}: ")),
+            None,
+        )
+        assert line is not None
+        expected = [code for code in SECONDARY_INTENTS if code in SECONDARY_BY_PRIMARY[category]]
+        assert [code.strip() for code in line.split(": ", 1)[1].split(",")] == expected
+
+
+def test_prompt_documents_boundaries_cross_category_example_and_negation(monkeypatch):
+    monkeypatch.setattr(intent_classify, "CLASSIFIER_VERSION", "email-intent-v5")
+    prompt = build_prompt("I don't want a refund, I just want an exchange", "Exchange", "en")
+
+    assert "易混二级意图边界" in prompt
+    for code in (
+        "duplicate_charge", "return_instructions", "return_shipping_fee", "refund_request",
+        "tracking_request", "delivery_estimate", "shipping_coverage", "missing_item", "unresolved_issue",
+    ):
+        assert code in prompt
+    assert "物流延误又被重复扣款" in prompt
+    assert "delay" in prompt
+    assert "P0" in prompt
+    assert "归 payment_dispute" in prompt
+    assert '"delay", "duplicate_charge"' in prompt
+    assert "归 logistics" not in prompt
+    assert "否定" in prompt
+    assert "I don't want a refund, I just want an exchange" in prompt
+    assert "我不要退款，我要换货" in prompt
+    assert "支付争议无更细匹配时优先 dispute" not in prompt
+    assert "按原因与具体诉求选择" not in prompt
+    assert "固有质量缺陷" not in prompt
+    assert "报销单据" not in prompt
+
+
+def test_prompt_documents_invoice_return_payment_and_defect_boundaries(monkeypatch):
+    monkeypatch.setattr(intent_classify, "CLASSIFIER_VERSION", "email-intent-v5")
+    default_prompt = build_prompt("I need an invoice", "Invoice", "en")
+    assert (
+        "- duplicate_charge 是同一订单重复扣款；unauthorized_transaction 是未授权交易；"
+        "chargeback/dispute/bank_dispute 是正式拒付或银行争议。"
+    ) in default_prompt
+    assert "支付争议无更细匹配时优先 dispute" not in default_prompt
+    assert "发票" not in default_prompt
+    assert "报销单据" not in default_prompt
+    assert "不得归 out_of_scope" not in default_prompt
+    assert "按原因与具体诉求选择" not in default_prompt
+    assert "枚举外编码" not in default_prompt
+    assert "固有质量缺陷" not in default_prompt
+    assert "外力造成的破损" not in default_prompt
+
+    monkeypatch.setattr(intent_classify, "CLASSIFIER_VERSION", "email-intent-v5.1")
+    prompt = build_prompt("I need an invoice", "Invoice", "en")
+
+    assert "发票" in prompt and "报销单据" in prompt
+    assert "不得归 out_of_scope" in prompt
+    assert "按原因与具体诉求选择" in prompt
+    assert "return_instructions" in prompt
+    assert "枚举外编码" in prompt
+    assert "无更细匹配时优先 dispute" in prompt
+    assert "固有质量缺陷" in prompt
+    assert "外力造成的破损" in prompt
+
+
+def test_classifier_version_switches_with_prompt_env(monkeypatch):
+    monkeypatch.setattr(intent_classify, "CLASSIFIER_VERSION", "email-intent-v5")
+    assert intent_classify.CLASSIFIER_VERSION == "email-intent-v5"
+    assert classifier_version() == "email-intent-v5"
+
+    monkeypatch.setattr(intent_classify, "CLASSIFIER_VERSION", "email-intent-v5.1")
+    assert classifier_version() == "email-intent-v5.1"
+    assert intent_classify.CLASSIFIER_VERSION == "email-intent-v5.1"
+
+
+def test_invoice_request_maps_to_returns_refund_other_and_rejects_unknown_return_code():
+    assert "return_request" not in SECONDARY_INTENTS
+    result = parse_classification(
+        json.dumps({"primary_category": "returns_refund", "intents": ["other"], "confidence": 0.85})
+    )
+    assert result["primary_category"] == "returns_refund"
+    assert result["intents"] == ["other"]
+    assert result["secondary_intent"] == "other"
+    with pytest.raises(ClassifySchemaError):
+        parse_classification(
+            json.dumps({"primary_category": "returns_refund", "intents": ["return_request"], "confidence": 0.8})
+        )
+
+
+def test_classify_skill_policy_allows_cross_category_intents():
+    """注入的业务细则必须允许跨类多意图，且与 prompt 示例一致。"""
+    skill = (
+        pathlib.Path(__file__).resolve().parents[1]
+        / "skills"
+        / "email_triage_classify"
+        / "SKILL.md"
+    ).read_text(encoding="utf-8")
+
+    assert "不要跨类组合" not in skill
+    assert "至少一项（非 other）属于 primary_category" in skill
+    assert "primary_category=payment_dispute" in skill
+    assert '["delay", "duplicate_charge"]' in skill
+
+
+def test_multi_intent_accepts_compatible_intents_and_keeps_first_for_legacy():
+    text = "How do I return this? Also, who pays the return shipping?"
+    quote = "do I return this"
+    result = parse_classification(
+        json.dumps(
+            {
+                "primary_category": "returns_refund",
+                "intents": ["return_instructions", "return_shipping_fee"],
+                "secondary_intent": "return_shipping_fee",
+                "confidence": 0.88,
+                "evidence_quote": quote,
+            }
+        ),
+        text,
+    )
+
+    assert result["primary_category"] == "returns_refund"
+    assert result["intents"] == ["return_instructions", "return_shipping_fee"]
+    assert result["secondary_intent"] == "return_instructions"
+    start = text.find(quote)
+    assert result["evidence"] == {"start": start, "end": start + len(quote)}
+    assert result["review_reason"] == "missing_or_invalid_evidence"
+
+
+def test_multi_intent_cross_category_preserves_all_and_risk():
+    result = parse_classification(
+        json.dumps(
+            {
+                "primary_category": "returns_refund",
+                "intents": ["refund_status", "bank_dispute"],
+                "secondary_intent": "bank_dispute",
+                "confidence": 0.8,
+            }
+        )
+    )
+
+    assert result["primary_category"] == "returns_refund"
+    assert result["intents"] == ["refund_status", "bank_dispute"]
+    assert result["secondary_intent"] == "refund_status"
+    assert result["red_line_reasons"] == ["intent:bank_dispute"]
+
+
+def test_secondary_intent_skips_cross_category_and_other_to_first_matching_primary():
+    result = parse_classification(
+        json.dumps(
+            {
+                "primary_category": "logistics",
+                "intents": ["duplicate_charge", "other", "delay"],
+                "secondary_intent": "duplicate_charge",
+                "confidence": 0.8,
+            }
+        )
+    )
+
+    assert result["primary_category"] == "logistics"
+    assert result["intents"] == ["duplicate_charge", "other", "delay"]
+    assert result["secondary_intent"] == "delay"
+
+
+def test_multi_intent_without_matching_primary_downgrades_without_red_line():
+    result = parse_classification(
+        json.dumps(
+            {
+                "primary_category": "logistics",
+                "intents": ["refund_request", "return_instructions"],
+                "secondary_intent": "refund_request",
+                "confidence": 0.8,
+            }
+        )
+    )
+
+    assert result["primary_category"] == "needs_review"
+    assert result["intents"] == ["other"]
+    assert result["secondary_intent"] == "other"
+    assert "red_line_reasons" not in result
+
+
+@pytest.mark.asyncio
+async def test_duplicate_charge_accepted_as_payment_dispute_p0(http_client):
+    http, client = http_client
+    client.messages.create.return_value = text_response(
+        classification(
+            primary_category="payment_dispute",
+            intents=["duplicate_charge"],
+            secondary_intent="duplicate_charge",
+        )
+    )
+
+    response = await http.post("/intent/classify", json={"text": "You charged my card twice for the same order."})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["primary_category"] == "payment_dispute"
+    assert body["intents"] == ["duplicate_charge"]
+    assert body["secondary_intent"] == "duplicate_charge"
+    assert body["suggested_tier"] == "t0"
+    assert body["priority_level"] == "p0"
+
+
+@pytest.mark.asyncio
+async def test_logistics_delay_and_duplicate_charge_preserves_both_and_is_p0(http_client):
+    http, client = http_client
+    client.messages.create.return_value = text_response(
+        classification(
+            primary_category="logistics",
+            intents=["delay", "duplicate_charge"],
+            secondary_intent="delay",
+        )
+    )
+
+    response = await http.post("/intent/classify", json={"text": "物流延误又被重复扣款"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["primary_category"] == "logistics"
+    assert body["intents"] == ["delay", "duplicate_charge"]
+    assert body["secondary_intent"] == "delay"
+    assert body["red_line"] is True
+    assert "intent:duplicate_charge" in body["red_line_reasons"]
+    assert body["suggested_tier"] == "t0"
+    assert body["priority_level"] == "p0"
 
 
 def _chatwoot_classification_rb() -> pathlib.Path:
@@ -543,3 +835,658 @@ async def test_custom_openai_provider_requires_auth_and_records_its_usage(http_c
     assert trace["llm_calls"][0]["cache_read_input_tokens"] == 20
     assert "estimated_cost_usd_nanos" not in trace["llm_calls"][0]
     assert "test-provider-key" not in response.text
+
+
+# ---------------------------------------------------------------------------
+# 集成回归：Skill 启动、store_scope 信任边界、路由直达与旁路容错
+# ---------------------------------------------------------------------------
+
+
+def _install_email_modules(monkeypatch, route_email, plan_email_experts):
+    import sys
+    import types
+
+    router = types.ModuleType("core.email_case_router")
+    router.route_email = route_email
+    experts = types.ModuleType("core.email_experts")
+    experts.plan_email_experts = plan_email_experts
+    monkeypatch.setitem(sys.modules, "core.email_case_router", router)
+    monkeypatch.setitem(sys.modules, "core.email_experts", experts)
+
+
+@pytest.mark.asyncio
+async def test_email_triage_lifespan_initializes_skill_manager(monkeypatch, tmp_path):
+    monkeypatch.setenv("SHOPMIND_ENV", "development")
+    monkeypatch.setenv("SHOPMIND_API_TOKENS", json.dumps({"s" * 32: {"user_id": "chatwoot", "role": "admin"}}))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("SHOPMIND_SKILLS_DIR", str(tmp_path))
+    monkeypatch.setattr(api, "_skill_manager", None)
+
+    async with api.lifespan(api.app):
+        assert api._skill_manager is not None
+        assert api._skill_manager.root_dir == tmp_path.resolve()
+
+
+def test_classify_skill_skips_keywords_without_changing_chat():
+    from core.skill_loader import Skill
+
+    classify_skill = Skill(
+        name="triage", description="", content="分类规则", path="triage", keywords=["退款"], agents=["classify"]
+    )
+    chat_skill = Skill(
+        name="general", description="", content="通用规则", path="general", keywords=["退款"], agents=["general"]
+    )
+
+    assert classify_skill.matches("hello without any keyword", "classify") is True
+    assert classify_skill.matches("hello without any keyword", "general") is False
+    assert classify_skill.matches("我要退款", "general") is False
+    assert chat_skill.matches("我要退款", "general") is True
+    assert chat_skill.matches("hello without any keyword", "classify") is False
+
+
+def test_skill_logs_do_not_contain_message_body(caplog, tmp_path):
+    from core.skill_loader import Skill, SkillManager
+
+    manager = SkillManager(str(tmp_path))
+    manager._skills = [
+        Skill(name="triage", description="", content="分类规则", path="triage", keywords=["refund"], agents=["classify"])
+    ]
+    body = "PRIVATE EMAIL BODY 987654"
+
+    with caplog.at_level("DEBUG", logger="core.skill_loader"):
+        assert "分类规则" in manager.prompt_for(body, "classify")
+        assert manager.prompt_for(body, "general") == ""
+
+    assert body not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["0:1", "1:0", "1/2", " 1:2", "1:2:3", "a:b", "1:", ":1"])
+async def test_classify_rejects_invalid_store_scope(http_client, scope):
+    http, client = http_client
+
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?", "store_scope": scope})
+
+    assert response.status_code == 422
+    assert client.messages.create.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "account",
+    [
+        {"user_id": "ops", "role": "admin"},
+        {"user_id": "ops", "role": "admin", "email_store_scopes": []},
+        {"user_id": "ops", "role": "admin", "email_store_scopes": ["56:78"]},
+        {"user_id": "ops", "role": "admin", "email_store_scopes": "12:34"},
+    ],
+)
+async def test_unauthorized_store_scope_falls_back_to_normal_classification(
+    http_client, monkeypatch, account
+):
+    http, client = http_client
+    seen = []
+
+    def route_email(text, subject, reply_context, store_scope):
+        seen.append(store_scope)
+        return None, {"matched": False, "reason": "not_exact"}
+
+    _install_email_modules(monkeypatch, route_email, lambda _result: {})
+    token = "b" * 32
+    monkeypatch.setenv("SHOPMIND_API_TOKENS", json.dumps({token: account}))
+
+    response = await http.post(
+        "/intent/classify",
+        json={"text": "Where is my refund?", "store_scope": "12:34"},
+        headers={"Authorization": "Bearer " + token},
+    )
+
+    assert response.status_code == 200
+    assert seen == [None]
+    assert client.messages.create.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_store_scope_without_account_falls_back_to_normal_classification(http_client, monkeypatch):
+    http, client = http_client
+    seen = []
+
+    def route_email(text, subject, reply_context, store_scope):
+        seen.append(store_scope)
+        return None, {"matched": False, "reason": "not_exact"}
+
+    _install_email_modules(monkeypatch, route_email, lambda _result: {})
+
+    response = await http.post(
+        "/intent/classify",
+        json={"text": "Where is my refund?", "store_scope": "12:34"},
+    )
+
+    assert response.status_code == 200
+    assert seen == [None]
+    assert client.messages.create.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_admin_with_configured_email_store_scope_passes_scope_to_router(http_client, monkeypatch):
+    http, client = http_client
+    seen = {}
+
+    def route_email(text, subject, reply_context, store_scope):
+        seen["route"] = (text, subject, reply_context, store_scope)
+        return None, {"matched": False, "reason": "not_exact"}
+
+    _install_email_modules(monkeypatch, route_email, lambda _result: {})
+    token = "d" * 32
+    monkeypatch.setenv(
+        "SHOPMIND_API_TOKENS",
+        json.dumps({
+            token: {
+                "user_id": "legacy-ops",
+                "role": "admin",
+                "email_store_scopes": ["12:34", "56:78"],
+            }
+        }),
+    )
+
+    response = await http.post(
+        "/intent/classify",
+        json={"text": " Where is my refund? ", "subject": "Refund", "store_scope": "12:34"},
+        headers={"Authorization": "Bearer " + token},
+    )
+
+    assert response.status_code == 200
+    assert seen["route"] == (" Where is my refund? ", "Refund", None, "12:34")
+    assert client.messages.create.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_approved_exact_route_skips_embedding_and_llm(http_client, monkeypatch):
+    http, client = http_client
+    calls = {}
+    plan_calls = []
+
+    def route_email(text, subject, reply_context, store_scope):
+        calls["route"] = (text, subject, reply_context, store_scope)
+        approved = {
+            "primary_category": "out_of_scope",
+            "intents": ["other"],
+            "secondary_intent": "other",
+            "sub_tags": ["thanks"],
+            "suggested_tier": "t2",
+            "priority_level": "p3",
+            "language": "en",
+            "confidence": 1.0,
+            "rationale": "approved pure thanks",
+            "red_line": False,
+            "red_line_reasons": [],
+            "intent_evidence": {"other": {"start": 0, "end": 9, "quote": "Thank you"}},
+        }
+        return approved, {"matched": True, "rule": "thanks"}
+
+    def plan_email_experts(result):
+        plan_calls.append(result)
+        return {"experts": ["general"], "requires_human": False}
+
+    async def candidates(_):
+        raise AssertionError("approved_exact must skip embedding")
+
+    _install_email_modules(monkeypatch, route_email, plan_email_experts)
+    monkeypatch.setattr("core.email_intent_candidates.email_intent_candidates", candidates)
+    monkeypatch.setenv(
+        "SHOPMIND_API_TOKENS",
+        json.dumps({
+            "c" * 32: {
+                "user_id": "ops",
+                "role": "admin",
+                "email_store_scopes": ["12:34"],
+            }
+        }),
+    )
+
+    response = await http.post(
+        "/intent/classify",
+        json={"text": "Thank you!", "subject": "Re: order", "store_scope": "12:34"},
+        headers={"Authorization": "Bearer " + "c" * 32},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["primary_category"] == "out_of_scope"
+    assert body["suggested_tier"] == "t2"
+    assert body["priority_level"] == "p3"
+    assert body["model"] is None
+    trace = body["trace"]
+    assert trace["route"] == "approved_exact"
+    assert trace["case_route"] == {"matched": True, "rule": "thanks"}
+    assert trace["intent_evidence"] == {"other": {"start": 0, "end": 9}}
+    assert "Thank you" not in json.dumps(trace["intent_evidence"])
+    assert trace["expert_plan"] == {"experts": ["general"], "requires_human": False}
+    assert trace["model"] is None
+    assert trace["llm_calls"] == []
+    assert "estimated_cost_usd_nanos" not in response.text
+    assert "price_version" not in response.text
+    assert calls["route"] == ("Thank you!", "Re: order", None, "12:34")
+    assert plan_calls[0]["primary_category"] == "out_of_scope"
+    assert client.messages.create.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_llm_route_records_router_trace_and_expert_plan(http_client, monkeypatch):
+    http, client = http_client
+    seen = {}
+    plan_seen = []
+
+    def route_email(text, subject, reply_context, store_scope):
+        seen["route"] = (text, subject, reply_context, store_scope)
+        return None, {"matched": False, "reason": "not_exact"}
+
+    def plan_email_experts(result):
+        plan_seen.append(result)
+        return {"experts": ["billing"], "requires_human": False}
+
+    async def candidates(text):
+        seen["embedding"] = text
+        return {"source": "local", "candidates": [], "margin": 0.0}
+
+    _install_email_modules(monkeypatch, route_email, plan_email_experts)
+    monkeypatch.setattr("core.email_intent_candidates.email_intent_candidates", candidates)
+
+    response = await http.post(
+        "/intent/classify", json={"text": " Where is my refund? ", "subject": "Refund"}
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    trace = body["trace"]
+    assert trace["route"] == "llm"
+    assert trace["case_route"] == {"matched": False, "reason": "not_exact"}
+    assert trace["embedding"]["source"] == "local"
+    assert trace["intent_evidence"] == {}
+    assert trace["expert_plan"] == {"experts": ["billing"], "requires_human": False}
+    assert seen["route"] == (" Where is my refund? ", "Refund", None, None)
+    assert seen["embedding"] == "Where is my refund?"
+    assert plan_seen[0]["primary_category"] == "returns_refund"
+    assert client.messages.create.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_llm_trace_intent_evidence_keeps_only_offsets(http_client, monkeypatch):
+    http, _client = http_client
+    plan_seen = []
+
+    def route_email(*_args):
+        return None, {"matched": False}
+
+    def plan_email_experts(result):
+        plan_seen.append(result)
+        return {"experts": ["general"]}
+
+    async def fake_classify(*_args, **_kwargs):
+        return {
+            "primary_category": "returns_refund",
+            "intents": ["refund_status"],
+            "secondary_intent": "refund_status",
+            "sub_tags": [],
+            "suggested_tier": "t1",
+            "priority_level": "p1",
+            "language": "en",
+            "confidence": 0.9,
+            "rationale": "refund question",
+            "red_line": False,
+            "red_line_reasons": [],
+            "intent_evidence": {
+                "refund_status": {"start": 3, "end": 9, "quote": "private email text"},
+                "invalid_without_offsets": {"quote": "private email text"},
+            },
+        }
+
+    async def candidates(_):
+        return {"source": "local", "candidates": [], "margin": 0.0}
+
+    _install_email_modules(monkeypatch, route_email, plan_email_experts)
+    monkeypatch.setattr("core.email_intent_candidates.email_intent_candidates", candidates)
+    monkeypatch.setattr("core.intent_classify.classify", fake_classify)
+
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?"})
+
+    assert response.status_code == 200
+    trace = response.json()["trace"]
+    assert trace["intent_evidence"] == {"refund_status": {"start": 3, "end": 9}}
+    assert "private email text" not in response.text
+    assert plan_seen[0]["intent_evidence"]["refund_status"]["quote"] == "private email text"
+    assert trace["expert_plan"] == {"experts": ["general"]}
+
+
+@pytest.mark.asyncio
+async def test_multi_intent_end_to_end_with_real_router_experts_and_parser(http_client, monkeypatch):
+    """真实 router/experts/parse_classification，仅 mock LLM 返回多意图原文引文。"""
+    http, client = http_client
+    monkeypatch.delenv("SHOPMIND_EMAIL_CASES_FILE", raising=False)
+    monkeypatch.delenv("SHOPMIND_EMAIL_EXACT_ENABLED", raising=False)
+    monkeypatch.setenv("SHOPMIND_EMAIL_EMBEDDING_ENABLED", "false")
+
+    text = "How do I return this? Also, who pays the return shipping?"
+    quote_return = "How do I return this"
+    quote_shipping = "who pays the return shipping"
+    client.messages.create.return_value = text_response(
+        {
+            "primary_category": "returns_refund",
+            "intents": ["return_instructions", "return_shipping_fee"],
+            "secondary_intent": "return_instructions",
+            "sub_tags": ["return", "return shipping"],
+            "language": "en",
+            "confidence": 0.88,
+            "rationale": "Customer asks how to return and who pays return shipping.",
+            "intent_quotes": {
+                "return_instructions": quote_return,
+                "return_shipping_fee": quote_shipping,
+            },
+        }
+    )
+
+    response = await http.post("/intent/classify", json={"text": text})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["primary_category"] == "returns_refund"
+    assert body["intents"] == ["return_instructions", "return_shipping_fee"]
+    assert body["secondary_intent"] == "return_instructions"
+    assert body["suggested_tier"] == "t1"
+    assert body["priority_level"] == "p1"
+    assert body["model"] == "test-classify-model"
+    assert body["review_reason"] is None
+    trace = body["trace"]
+    assert trace["route"] == "llm"
+    assert trace["case_route"]["router"] == "email_case_router"
+    assert trace["case_route"]["decision"] == "llm"
+    assert trace["case_route"]["scope"] is None
+    assert trace["case_route"]["recall"] == []
+    assert trace["case_route"]["exact"]["matched"] is False
+    assert trace["embedding"] is None
+    start_return = text.find(quote_return)
+    start_shipping = text.find(quote_shipping)
+    assert trace["intent_evidence"] == {
+        "return_instructions": {"start": start_return, "end": start_return + len(quote_return)},
+        "return_shipping_fee": {"start": start_shipping, "end": start_shipping + len(quote_shipping)},
+    }
+    assert quote_return not in json.dumps(trace["intent_evidence"])
+    assert quote_shipping not in json.dumps(trace["intent_evidence"])
+    assert trace["expert_plan"] == {
+        "experts": [
+            {
+                "role": "after_sales",
+                "intents": ["return_instructions", "return_shipping_fee"],
+                "checks": [
+                    "confirm_order_reference",
+                    "verify_purchase_reference",
+                    "provide_return_instructions",
+                    "verify_return_label_requirement",
+                    "verify_return_fee_policy",
+                    "check_shipping_fee_responsibility",
+                ],
+            }
+        ],
+        "states": {
+            "return_instructions": "return_guidance",
+            "return_shipping_fee": "return_fee_review",
+        },
+        "requires_human": False,
+    }
+    assert client.messages.create.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_real_tmp_cases_file_pure_thanks_skips_llm_and_embedding(
+    http_client, monkeypatch, tmp_path
+):
+    http, client = http_client
+    cases = tmp_path / "cases.json"
+    cases.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cases": [
+                    {
+                        "id": "thanks-1",
+                        "scope": "12:34",
+                        "intent": "out_of_scope",
+                        "text": "Thank you!",
+                        "approved": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SHOPMIND_EMAIL_CASES_FILE", str(cases))
+    monkeypatch.setenv("SHOPMIND_EMAIL_EXACT_ENABLED", "true")
+    token = "e" * 32
+    monkeypatch.setenv(
+        "SHOPMIND_API_TOKENS",
+        json.dumps({
+            token: {
+                "user_id": "legacy-ops",
+                "role": "admin",
+                "email_store_scopes": ["12:34"],
+            }
+        }),
+    )
+
+    async def candidates(_):
+        raise AssertionError("approved_exact must skip embedding")
+
+    monkeypatch.setattr("core.email_intent_candidates.email_intent_candidates", candidates)
+
+    response = await http.post(
+        "/intent/classify",
+        json={"text": "Thank you!", "store_scope": "12:34"},
+        headers={"Authorization": "Bearer " + token},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["primary_category"] == "out_of_scope"
+    assert body["intents"] == ["other"]
+    assert body["suggested_tier"] == "t2"
+    assert body["priority_level"] == "p3"
+    assert body["model"] is None
+    trace = body["trace"]
+    assert trace["route"] == "approved_exact"
+    assert trace["case_route"]["decision"] == "exact"
+    assert trace["case_route"]["scope"] == "12:34"
+    assert trace["case_route"]["exact"]["case_id"] == "thanks-1"
+    assert trace["case_route"]["recall"] == [
+        {"id": "thanks-1", "score": 1.0, "intent": "out_of_scope"}
+    ]
+    assert trace["intent_evidence"] == {}
+    assert trace["expert_plan"] == {
+        "experts": [],
+        "states": {"other": "no_action_required"},
+        "requires_human": False,
+    }
+    assert trace["model"] is None
+    assert trace["llm_calls"] == []
+    assert "estimated_cost_usd_nanos" not in json.dumps(trace)
+    assert "price_version" not in json.dumps(trace)
+    assert client.messages.create.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_real_cases_are_not_used_without_authorized_store_scope(
+    http_client, monkeypatch, tmp_path
+):
+    http, client = http_client
+    cases = tmp_path / "cases.json"
+    cases.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cases": [
+                    {
+                        "id": "thanks-1",
+                        "scope": "12:34",
+                        "intent": "out_of_scope",
+                        "text": "Thank you!",
+                        "approved": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SHOPMIND_EMAIL_CASES_FILE", str(cases))
+    monkeypatch.setenv("SHOPMIND_EMAIL_EXACT_ENABLED", "true")
+    monkeypatch.setenv("SHOPMIND_EMAIL_EMBEDDING_ENABLED", "false")
+    token = "f" * 32
+    monkeypatch.setenv(
+        "SHOPMIND_API_TOKENS",
+        json.dumps({token: {"user_id": "legacy-ops", "role": "admin"}}),
+    )
+
+    response = await http.post(
+        "/intent/classify",
+        json={"text": "Thank you!", "store_scope": "12:34"},
+        headers={"Authorization": "Bearer " + token},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    trace = body["trace"]
+    assert trace["route"] == "llm"
+    assert trace["case_route"]["scope"] is None
+    assert trace["case_route"]["cases"]["approved_scoped"] == 0
+    assert trace["case_route"]["recall"] == []
+    assert trace["case_route"]["exact"]["matched"] is False
+    assert client.messages.create.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_email_embedding_can_be_disabled(http_client, monkeypatch):
+    http, client = http_client
+
+    async def candidates(_):
+        raise AssertionError("embedding must be skipped when disabled")
+
+    _install_email_modules(monkeypatch, lambda *_args: (None, {"matched": False}), lambda _result: {})
+    monkeypatch.setattr("core.email_intent_candidates.email_intent_candidates", candidates)
+    monkeypatch.setenv("SHOPMIND_EMAIL_EMBEDDING_ENABLED", "false")
+
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?"})
+
+    assert response.status_code == 200
+    trace = response.json()["trace"]
+    assert trace["embedding"] is None
+    assert trace["route"] == "llm"
+    assert client.messages.create.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_embedding_error_does_not_block_classification(http_client, monkeypatch):
+    http, client = http_client
+
+    async def candidates(_):
+        raise RuntimeError("embedding sidecar down")
+
+    _install_email_modules(monkeypatch, lambda *_args: (None, {"matched": False}), lambda _result: {})
+    monkeypatch.setattr("core.email_intent_candidates.email_intent_candidates", candidates)
+
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?"})
+
+    assert response.status_code == 200
+    trace = response.json()["trace"]
+    assert trace["route"] == "llm"
+    assert trace["embedding"]["source"] == "unavailable"
+    assert trace["embedding"]["candidates"] == []
+    assert client.messages.create.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_postprocess_and_provider_errors_keep_trace(http_client, monkeypatch):
+    http, client = http_client
+
+    def plan_email_experts(_result):
+        raise RuntimeError("expert planner unavailable")
+
+    _install_email_modules(monkeypatch, lambda *_args: (None, {"matched": False}), plan_email_experts)
+
+    async def candidates(_):
+        raise RuntimeError("embedding sidecar down")
+
+    monkeypatch.setattr("core.email_intent_candidates.email_intent_candidates", candidates)
+
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?"})
+    assert response.status_code == 200
+    trace = response.json()["trace"]
+    assert trace["route"] == "llm"
+    assert trace["case_route"] == {"matched": False}
+    assert trace["expert_plan"] == {"error": "RuntimeError"}
+    assert len(trace["llm_calls"]) == 1
+
+    client.messages.create.side_effect = RuntimeError("provider unavailable")
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?"})
+    assert response.status_code == 502
+    trace = response.json()["trace"]
+    assert trace["route"] == "llm"
+    assert trace["case_route"] == {"matched": False}
+    assert trace["intent_evidence"] == {}
+    assert trace["expert_plan"] == {}
+    assert trace["llm_calls"][0]["input_tokens"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,expected,code", [
+    (401, 422, "provider_unauthorized"), (403, 422, "provider_unauthorized"),
+    (400, 422, "provider_invalid_request"), (404, 422, "provider_invalid_request"),
+    (422, 422, "provider_invalid_request"), (429, 502, None), (503, 502, None),
+    (None, 504, None),
+])
+@pytest.mark.parametrize("sdk", ["openai_compatible", "anthropic"])
+async def test_provider_failure_contract(http_client, status, expected, code, sdk):
+    from anthropic import APIStatusError, APITimeoutError
+
+    http, client = http_client
+    request = httpx.Request("POST", "https://provider.example/v1/messages")
+    secret = "synthetic-private-key"
+    if status is None:
+        error = APITimeoutError(request) if sdk == "anthropic" else httpx.ReadTimeout(secret, request=request)
+    else:
+        upstream = httpx.Response(status, request=request, text=secret)
+        if sdk == "anthropic":
+            error = APIStatusError(secret, response=upstream, body=secret)
+        else:
+            error = httpx.HTTPStatusError(secret, request=request, response=upstream)
+    client.messages.create.side_effect = error
+    request_id = str(uuid.uuid4())
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?", "request_id": request_id})
+    assert response.status_code == expected
+    assert response.json().get("code") == code
+    assert response.json()["trace"]["request_id"] == request_id
+    assert secret not in response.text
+    client.messages.create.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_slow_provider_cannot_outlive_the_http_budget(http_client, monkeypatch):
+    http, client = http_client
+    monkeypatch.setattr(api, "_EMAIL_CLASSIFY_DEADLINE_S", 0.04, raising=False)
+    monkeypatch.setenv("SHOPMIND_CLASSIFY_TIMEOUT_S", "60")
+    monkeypatch.setenv("SHOPMIND_EMAIL_EMBEDDING_ENABLED", "false")
+    cancelled = asyncio.Event()
+
+    async def slow_provider(**kwargs):
+        try:
+            await asyncio.sleep(0.2)
+            return text_response(classification())
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    client.messages.create.side_effect = slow_provider
+    request_id = str(uuid.uuid4())
+    response = await http.post("/intent/classify", json={"text": "Where is my refund?", "request_id": request_id})
+    assert response.status_code == 504
+    assert cancelled.is_set()
+    assert response.json()["trace"]["request_id"] == request_id
+    assert response.json()["trace"]["llm_calls"][0]["status"] == "error"
+    client.messages.create.assert_awaited_once()

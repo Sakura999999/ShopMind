@@ -37,6 +37,9 @@ class Skill:
         if self.agents and agent_type and agent_type.lower() not in self.agents:
             return False
 
+        if agent_type and agent_type.lower() == "classify":
+            return True
+
         if not self.keywords:
             return True
 
@@ -119,11 +122,14 @@ class SkillManager:
         """运行时热加载入口，供 API 调用。"""
         return self.load()
 
-    def prompt_for(self, message: str, agent_type: Optional[str] = None) -> str:
+    def prompt_for(
+        self, message: str, agent_type: Optional[str] = None, *, exclude_skill: Optional[Skill] = None,
+    ) -> str:
         """
         为当前用户请求构建 Skill prompt。
 
         只注入匹配的 Skill，并按总长度截断，避免挤占主对话上下文。
+        exclude_skill 可跳过调用方已整合的具体 Skill 实例。
         """
         blocks: List[str] = []
         matched: List[tuple[Skill, List[str]]] = []
@@ -131,7 +137,7 @@ class SkillManager:
         lowered_message = (message or "").lower()
 
         for skill in self._skills:
-            if not skill.matches(message, agent_type):
+            if skill is exclude_skill or not skill.matches(message, agent_type):
                 continue
             matched_keywords = [
                 keyword for keyword in skill.keywords
@@ -147,11 +153,7 @@ class SkillManager:
                 break
 
         if not blocks:
-            logger.debug(
-                "Skills 未命中: agent=%s message=%r",
-                agent_type or "all",
-                (message or "")[:80],
-            )
+            logger.debug("Skills 未命中: agent=%s", agent_type or "all")
             return ""
 
         detail = "; ".join(
@@ -159,10 +161,9 @@ class SkillManager:
             for skill, keywords in matched
         )
         logger.info(
-            "Skills 已注入: agent=%s matched=%s message=%r",
+            "Skills 已注入: agent=%s matched=%s",
             agent_type or "all",
             detail,
-            (message or "")[:80],
         )
 
         return (

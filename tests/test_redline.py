@@ -57,6 +57,19 @@ class TestChargebackDetection:
 
 
 class TestLegalDetection:
+    def test_report_to_authorities_with_platform_list(self):
+        result = detect_redline("We will report the matter to Platform A, Platform B and the relevant authorities.")
+        assert result.highest_category is RedlineCategory.LEGAL
+        assert result.must_escalate is True
+
+    @pytest.mark.parametrize("text", [
+        "I will not report this to the authorities.",
+        "Please report the issue to support. The local authorities cleared it.",
+        "The customs authorities received my package.",
+    ])
+    def test_routine_or_negated_authority_mention(self, text):
+        assert detect_redline(text).must_escalate is False
+
     """法律、监管、律师相关表述必须升级。"""
 
     @pytest.mark.parametrize(
@@ -239,3 +252,22 @@ class TestLanguageTagging:
     def test_multiple_languages(self):
         result = detect_redline("chargeback and also mi abogado")
         assert set(result.languages) == {"en", "es"}
+
+
+def test_swedish_delay_keeps_review_and_preserves_handover_escalation():
+    body = "Paketet har inte kommit fram. Det är fem dagar försenat."
+    assert detect_redline(body).severity == RedlineSeverity.WEAK
+    assert detect_redline("Paketet har inte kommit fram.").must_escalate
+    assert detect_redline("Levererat\n" + body).must_escalate
+    assert detect_redline(body + " Jag har aldrig fått paketet.").must_escalate
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("La mia carta di credito è stata clonata.", True),
+    ("The support was terrible. I’ll share this online.", True),
+    ("La carta non è stata clonata.", False),
+    ("Great service! I will share this online.", False),
+    ("Terrible service, but I will not share this online.", False),
+])
+def test_payment_card_and_public_complaint(text, expected):
+    assert detect_redline(text).triggered is expected
